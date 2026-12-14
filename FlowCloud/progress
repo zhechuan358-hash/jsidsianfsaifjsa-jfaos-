@@ -1,0 +1,16 @@
+#!/bin/bash
+set -eu
+d="$HOME/Library/Application Support/FlowCloud"
+mkdir -p "$d"
+if [[ ${1:-} = clear ]]; then
+  msg=clear
+elif [[ ${1:-} =~ ^([0-9]|[1-9][0-9]|100)$ && -n ${2:-} ]]; then
+  msg="$1 $2"
+else
+  echo 'Usage: ./progress 45 "导出视频" | ./progress clear' >&2
+  exit 2
+fi
+umask 077
+tmp=$(mktemp "$d/task.XXXXXX")
+printf '%s\n' "$msg" > "$tmp"
+mv "$tmp" "$d/progress"
