@@ -13,19 +13,30 @@ enum HoverPolicy {
 
 final class HoverContext {
     private(set) var overview = false
+    private var reading = false
+    private let queue = DispatchQueue(label: "local.flowcloud.hover-context", qos: .userInitiated)
     var browser = HoverPolicy.browser(NSWorkspace.shared.frontmostApplication?.bundleIdentifier)
     var allowed: Bool { !browser && !overview }
     func refresh() {
         browser = HoverPolicy.browser(NSWorkspace.shared.frontmostApplication?.bundleIdentifier)
-        guard let dock = NSRunningApplication.runningApplications(withBundleIdentifier: "com.apple.dock").first,
-              let windows = CGWindowListCopyWindowInfo(.optionOnScreenOnly, kCGNullWindowID) as? [[String: Any]] else { return }
-        // Match Dock by PID: its display name is localized on Chinese macOS.
-        overview = windows.contains { window in
-            guard (window[kCGWindowOwnerPID as String] as? Int) == Int(dock.processIdentifier),
-                  let layer = window[kCGWindowLayer as String] as? Int,
-                  let bounds = window[kCGWindowBounds as String] as? [String: CGFloat],
-                  let width = bounds["Width"], let height = bounds["Height"] else { return false }
-            return NSScreen.screens.contains { HoverPolicy.overview(layer: layer, width: width, height: height, screen: $0.frame.size) }
+        guard !reading else { return }
+        guard let dock = NSRunningApplication.runningApplications(withBundleIdentifier: "com.apple.dock").first else { overview = false; return }
+        let pid = Int(dock.processIdentifier), screens = NSScreen.screens.map { $0.frame.size }
+        reading = true
+        queue.async {
+            let windows = CGWindowListCopyWindowInfo(.optionOnScreenOnly, kCGNullWindowID) as? [[String: Any]]
+            // Match Dock by PID: its display name is localized on Chinese macOS.
+            let active = windows?.contains { window in
+                guard (window[kCGWindowOwnerPID as String] as? Int) == pid,
+                      let layer = window[kCGWindowLayer as String] as? Int,
+                      let bounds = window[kCGWindowBounds as String] as? [String: CGFloat],
+                      let width = bounds["Width"], let height = bounds["Height"] else { return false }
+                return screens.contains { HoverPolicy.overview(layer: layer, width: width, height: height, screen: $0) }
+            }
+            DispatchQueue.main.async {
+                self.reading = false
+                if let active { self.overview = active }
+            }
         }
     }
 }

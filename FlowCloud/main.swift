@@ -179,7 +179,7 @@ final class Monitor: ObservableObject {
         contentUntil=now.addingTimeInterval(5)
     }
     func resetSection(now:Date=Date()) {
-        if !expanded && now>=contentUntil {section = .notifications}
+        if !expanded && now>=contentUntil && section != .notifications {section = .notifications}
     }
     @Published var preferredWidth: CGFloat?
     @Published var maximumWidth: CGFloat = 720
@@ -410,10 +410,20 @@ let instanceFD=prepareLaunch()
 let model = Monitor()
 let hoverContext = HoverContext()
 let deviceWatcher = DeviceWatcher()
+let devicePresentation = DevicePresentation()
 let favoriteStore = MainActor.assumeIsolated {
     let store=FavoriteStore()
-    store.onAdd={model.receivedContent(.favorites)}
+    store.onAdd={[weak store] item in
+        model.receivedContent(.favorites)
+        model.alert(store?.feedback ?? "已收藏",Source(item.url.map{.web($0)} ?? .detail,"bookmark.fill",.mint),item.title,ephemeral:true)
+    }
     return store
+}
+let browserInbox = BrowserInbox { capture in
+    MainActor.assumeIsolated {
+        let saved = favoriteStore.add(capture) != nil
+        return BrowserReply(ok: saved, error: saved ? "" : favoriteStore.feedback)
+    }
 }
 final class IslandPanel:NSPanel {
     var acceptsInput = false
@@ -516,6 +526,7 @@ func track() {
     guard !hidden && !model.busy && !dialogActive else { return }
     model.expireBanner()
     model.resetSection()
+    devicePresentation.update(available:!model.expanded && !model.banner && !hoverContext.overview)
     hitPanel.ignoresMouseEvents=hoverContext.overview
     if hoverContext.overview {
         if model.expanded {fold()}
@@ -527,7 +538,7 @@ func track() {
     // The surface touches the notch; its visible bounds are also its hit area.
     let overTrigger=y>=0 && y<=r.height+5 && x<r.width/2
     let overCard=model.expanded && x<model.contentWidth/2 && y>=r.height && y<=r.height+model.surfaceHeight
-    let overPreview=model.banner && x<model.previewWidth/2 && y>=r.height && y<=r.height+44
+    let overPreview=(model.banner || devicePresentation.current != nil) && x<model.previewWidth/2 && y>=r.height && y<=r.height+(model.banner ? 44:DevicePresentation.height)
     flowPanel.ignoresMouseEvents = !overPreview && !overCard && !(overTrigger && y<=r.height)
     switch interaction.update(now:ProcessInfo.processInfo.systemUptime,trigger:overTrigger,card:overCard || model.dragTarget || model.favoriteInteraction || model.resizing || Date()<model.contentUntil,expanded:model.expanded,dragging:NSEvent.pressedMouseButtons != 0,hoverAllowed:hoverContext.allowed) {
     case .show: expand(true)
@@ -987,6 +998,7 @@ struct NotchSilhouette: Shape {
 }
 struct Wing:View {
     @ObservedObject var m:Monitor
+    @ObservedObject private var connections = devicePresentation
     var body:some View {
         HStack(spacing:0){
             Group {
@@ -999,6 +1011,9 @@ struct Wing:View {
                 else if m.fraction != nil && (!m.task.isEmpty || m.paused == nil) {ActivityGlyph(size:20)}
                 else if m.fraction != nil {SourceIcon(source:m.activeSource,size:20)}
                 else if m.banner, let latest=m.preview {SourceIcon(source:latest.source,size:20)}
+                else if !m.expanded, let event=connections.current {
+                    Image(systemName:event.device.symbol).font(.system(size:17,weight:.medium)).foregroundStyle(.mint)
+                }
                 else if m.hasNewContent && m.section == .favorites {
                     Image(systemName:"bookmark.fill").font(.system(size:13,weight:.medium)).foregroundStyle(.mint)
                 } else if m.hasNewContent && !m.files.isEmpty {
@@ -1052,6 +1067,7 @@ struct Cloud:View {
     @ObservedObject var m:Monitor
     @ObservedObject private var favorites = favoriteStore
     @ObservedObject private var devices = deviceWatcher
+    @ObservedObject private var connections = devicePresentation
     @State private var resizeStart: CGFloat?
     @Environment(\.accessibilityReduceMotion) var reduce
     @State private var expandedHeight:CGFloat=132
@@ -1276,6 +1292,7 @@ struct Cloud:View {
     }
     var body:some View {
         let width=m.expanded ? m.contentWidth:m.previewWidth
+        let showingDevice=connections.current != nil && !m.expanded && !m.banner
         ZStack(alignment:.top) {
             Color.clear
             // One surface stays alive through banner, expansion and rapid reversals.
@@ -1287,7 +1304,11 @@ struct Cloud:View {
                     .offset(y:reduce || m.expanded ? 0:6)
                     .allowsHitTesting(m.expanded)
                     .accessibilityHidden(!m.expanded)
-                if let e=m.preview {
+                if showingDevice,let event=connections.current {
+                    Button {Source(.bluetooth).open(event.device.name)} label:{
+                        DeviceConnectionView(event:event).frame(width:m.previewWidth)
+                    }.buttonStyle(.plain).id(event.id)
+                } else if let e=m.preview {
                     Button {e.source.open(e.text,details:e.details,notificationApp:e.notificationKey?.bundleIdentifier)} label:{
                         HStack(spacing:8) {
                             SourceIcon(source:e.source,size:20)
@@ -1299,21 +1320,22 @@ struct Cloud:View {
                         .opacity(m.expanded ? 0:1).allowsHitTesting(!m.expanded && m.banner)
                         .accessibilityHidden(m.expanded || !m.banner)
                 }
-            }.frame(width:width,height:m.expanded ? expandedHeight:44,alignment:.top)
+            }.frame(width:width,height:m.expanded ? expandedHeight:(showingDevice ? DevicePresentation.height:44),alignment:.top)
                 .modifier(LiquidSurface(neckWidth:m.neckWidth))
                 .overlay(alignment:.leading){if m.expanded {resizeEdge(true)}}
                 .overlay(alignment:.trailing){if m.expanded {resizeEdge(false)}}
                 .onGeometryChange(for:CGFloat.self){$0.size.height} action:{m.surfaceHeight=$0}
                 .onDrop(of:[UTType.fileURL.identifier,UTType.url.identifier,UTType.plainText.identifier],delegate:FileDrop(m:m))
-                .modifier(NotchSlide(progress:reduce ? 1:(m.expanded || m.banner ? 1:0),collapsedWidth:m.triggerWidth,expandedWidth:width))
-                .opacity(reduce && !m.expanded && !m.banner ? 0:1)
-                .allowsHitTesting(m.expanded || m.banner)
-                .accessibilityHidden(!m.expanded && !m.banner)
+                .modifier(NotchSlide(progress:reduce ? 1:(m.expanded || m.banner || showingDevice ? 1:0),collapsedWidth:m.triggerWidth,expandedWidth:width))
+                .opacity(reduce && !m.expanded && !m.banner && !showingDevice ? 0:1)
+                .allowsHitTesting(m.expanded || m.banner || showingDevice)
+                .accessibilityHidden(!m.expanded && !m.banner && !showingDevice)
         }
 
         .clipped()
         .animation(motion,value:m.expanded)
         .animation(motion,value:m.banner)
+        .animation(motion,value:connections.current?.id)
         .animation(reduce ? .easeOut(duration:0.12):.spring(response:0.42,dampingFraction:0.72),value:expandedHeight)
         .animation(reduce || m.resizing ? nil:motion,value:m.contentWidth)
         .onChange(of:m.contentWidth){positionPanel()}
@@ -1445,6 +1467,12 @@ final class MenuActions: NSObject {
         showPanel()
         model.alert("流体云 · 横幅展示测试",Source(.detail,"bell.fill"),"此测试仅验证浮窗显示，不代表已收到第三方通知。",ephemeral:true)
     }
+    @objc func previewHeadphones() {
+        hidden=false
+        fold()
+        showPanel()
+        devicePresentation.enqueue(ConnectedDevice(id:"preview",name:"耳机动效预览",symbol:"airpodspro"),connected:true,preview:true)
+    }
     @objc func shot() { capture(false) }
     @objc func movie() { capture(true) }
 }
@@ -1460,6 +1488,7 @@ menu.addItem(withTitle:"退出 FlowCloud",action:#selector(NSApplication.termina
 menu.insertItem(noticeStatus,at:0)
 menu.insertItem(withTitle:"管理通知连接…",action:#selector(MenuActions.bridge),keyEquivalent:"",at:1).target=actions
 menu.insertItem(withTitle:"测试刘海横幅",action:#selector(MenuActions.testNotice),keyEquivalent:"",at:2).target=actions
+menu.insertItem(withTitle:"预览耳机动效",action:#selector(MenuActions.previewHeadphones),keyEquivalent:"",at:3).target=actions
 status.menu = menu
 updateBanners()
 Timer.scheduledTimer(withTimeInterval:0.4,repeats:true){_ in updateBanners()}
@@ -1536,7 +1565,7 @@ if model.linked && !AXIsProcessTrusted() && !UserDefaults.standard.bool(forKey:"
 }
 Timer.scheduledTimer(withTimeInterval:1,repeats:true){_ in model.refresh(); updateLinks() }
 deviceWatcher.onChange={device,connected in
-    model.alert(device.name + (connected ? " · 已连接":" · 已断开"),Source(.bluetooth,device.symbol,connected ? .mint:.gray),ephemeral:true)
+    devicePresentation.enqueue(device,connected:connected)
 }
 deviceWatcher.refresh()
 let deviceTimer=Timer(timeInterval:2,repeats:true){_ in deviceWatcher.refresh()}

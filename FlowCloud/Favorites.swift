@@ -154,7 +154,7 @@ enum FavoriteParser {
 @MainActor final class FavoriteStore: ObservableObject {
     @Published private(set) var items: [Favorite] = []
     @Published var feedback = ""
-    var onAdd: (() -> Void)?
+    var onAdd: ((Favorite) -> Void)?
     private let file: URL
     private var tasks: [UUID: Task<Void, Never>] = [:]
     init(file: URL = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support/FlowCloud/favorites.json")) {
@@ -178,15 +178,36 @@ enum FavoriteParser {
     }
     @discardableResult func add(_ raw: String, fetch: Bool = true) -> UUID? {
         guard let item = FavoriteParser.input(raw) else { feedback = "先粘贴链接或要收藏的内容"; return nil }
-        if let existing = items.first(where: { $0.key == item.key || $0.resolvedURL.map(FavoriteParser.key) == item.key }) {
+        return insert(item, fetch: fetch)
+    }
+    @discardableResult func add(_ capture: BrowserCapture) -> UUID? {
+        guard capture.valid, let url = FavoriteParser.webURL(capture.url) else { feedback = "网页链接无法识别"; return nil }
+        let item = Favorite(raw: capture.url, title: capture.title.isEmpty ? (url.host ?? "网页") : capture.title,
+                            summary: capture.summary, url: url, author: capture.author, state: .saved)
+        return insert(item, fetch: false, captured: true)
+    }
+    private func insert(_ item: Favorite, fetch: Bool, captured: Bool = false) -> UUID? {
+        if let index = items.firstIndex(where: { $0.key == item.key || $0.resolvedURL.map(FavoriteParser.key) == item.key }) {
+            let existing = items[index]
+            if captured {
+                items[index].title = item.title
+                if !item.summary.isEmpty { items[index].summary = item.summary }
+                if !item.author.isEmpty { items[index].author = item.author }
+                items[index].state = .saved
+                items[index].message = ""
+                if items[index] != existing && !save() { items[index] = existing; return nil }
+                tasks[existing.id]?.cancel()
+                tasks[existing.id] = nil
+            }
             feedback = "这条内容已收藏"
+            onAdd?(items[index])
             return existing.id
         }
         guard items.count < 200 else { feedback = "收藏已满，请先移除一条"; return nil }
         items.insert(item, at: 0)
         guard save() else { items.removeAll { $0.id == item.id }; return nil }
-        feedback = ""
-        onAdd?()
+        feedback = "已收藏"
+        onAdd?(item)
         if fetch { refresh(item.id) }
         return item.id
     }

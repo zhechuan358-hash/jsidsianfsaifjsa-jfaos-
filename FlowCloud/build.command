@@ -3,7 +3,9 @@ set -eu
 cd "$(dirname "$0")"
 dir=Release/FlowCloud.app/Contents
 mkdir -p "$dir/MacOS"
-swiftc -module-cache-path "/tmp/flowModules" -O main.swift Favorites.swift LiquidSurface.swift DeviceConnections.swift ActivityGlyph.swift ThinScrollBar.swift FluidTabs.swift HoverContext.swift -o "$dir/MacOS/FlowCloud"
+mkdir -p "$dir/Resources"
+swiftc -module-cache-path "/tmp/flowModules" -O main.swift Favorites.swift BrowserCapture.swift BrowserInbox.swift LiquidSurface.swift DeviceConnections.swift DevicePresentation.swift ActivityGlyph.swift ThinScrollBar.swift FluidTabs.swift HoverContext.swift -o "$dir/MacOS/FlowCloud"
+swiftc -module-cache-path "/tmp/flowModules" -O BrowserCapture.swift BrowserHost/main.swift -o "$dir/Resources/FlowCloudBrowserHost"
 cat > "$dir/Info.plist" <<'END'
 <plist version="1.0"><dict>
 <key>CFBundleIdentifier</key><string>local.flowcloud</string>

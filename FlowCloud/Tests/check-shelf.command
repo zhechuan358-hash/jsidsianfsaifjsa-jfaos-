@@ -16,6 +16,10 @@ model.resetSection(now:now.addingTimeInterval(4.9))
 precondition(model.section == .favorites)
 model.resetSection(now:now.addingTimeInterval(5))
 precondition(model.section == .notifications)
+var refreshes=0
+let observation=model.objectWillChange.sink { refreshes+=1 }
+for _ in 0..<40 {model.resetSection(now:now.addingTimeInterval(6))}
+precondition(refreshes==0,"Idle hover tracking must not redraw the panel")
 model.section = .shelf
 precondition(model.contentWidth==width)
 model.section = .favorites
