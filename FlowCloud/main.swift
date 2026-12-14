@@ -172,6 +172,15 @@ enum PanelSection { case notifications, shelf, favorites }
 final class Monitor: ObservableObject {
     @Published var expanded = false
     @Published var section: PanelSection = .notifications
+    var contentUntil=Date.distantPast
+    var hasNewContent:Bool {Date()<contentUntil}
+    func receivedContent(_ section:PanelSection,now:Date=Date()) {
+        self.section=section
+        contentUntil=now.addingTimeInterval(5)
+    }
+    func resetSection(now:Date=Date()) {
+        if !expanded && now>=contentUntil {section = .notifications}
+    }
     @Published var preferredWidth: CGFloat?
     @Published var maximumWidth: CGFloat = 720
     var resizing = false
@@ -238,6 +247,7 @@ final class Monitor: ObservableObject {
             added+=1
         }
         fileFeedback=added > 0 ? "已暂存 \(added) 项" : (files.count >= 8 ? "暂存已满，先移除一项" : "文件已暂存或不可访问")
+        if added>0 {receivedContent(.shelf)}
         return added > 0
     }
     var lastSnapshot:String?
@@ -270,6 +280,8 @@ final class Monitor: ObservableObject {
     var surfaceHeight:CGFloat = 132
     var hasActivity:Bool { plan != nil || chat || fraction != nil }
     var triggerWidth:CGFloat { gap+100 }
+    var neckWidth:CGFloat {triggerWidth-12-2*min(13,bar/2)}
+    var previewWidth:CGFloat {min(contentWidth,triggerWidth)}
     @Published var busy = false
     @Published var unavailable = Set<UInt32>()
     @Published var power = "—"; @Published var cpu = "—"; @Published var disk = "—"
@@ -396,8 +408,13 @@ func prepareLaunch() -> Int32 {
 }
 let instanceFD=prepareLaunch()
 let model = Monitor()
+let hoverContext = HoverContext()
 let deviceWatcher = DeviceWatcher()
-let favoriteStore = MainActor.assumeIsolated { FavoriteStore() }
+let favoriteStore = MainActor.assumeIsolated {
+    let store=FavoriteStore()
+    store.onAdd={model.receivedContent(.favorites)}
+    return store
+}
 final class IslandPanel:NSPanel {
     var acceptsInput = false
     override var canBecomeKey: Bool { acceptsInput }
@@ -448,10 +465,16 @@ struct NotchInteraction {
         grace=now+allowance
     }
     mutating func restore(now:Double,expanded:Bool) {
+        let hovered=openedByHover
         self=NotchInteraction()
-        if expanded {grace=now+0.5}
+        if expanded {grace=now+0.5;openedByHover=hovered}
     }
-    mutating func update(now:Double, trigger:Bool, card:Bool, expanded:Bool, dragging:Bool)->Action {
+    mutating func update(now:Double, trigger:Bool, card:Bool, expanded:Bool, dragging:Bool,hoverAllowed:Bool=true)->Action {
+        if !hoverAllowed {
+            entered=nil
+            if expanded && openedByHover {dismiss();return .hide}
+            if !expanded {return .none}
+        }
         if !trigger { entered=nil;waitForExit=false }
         if expanded {
             if trigger || card {
@@ -482,6 +505,7 @@ func expand(_ show: Bool) {
     model.expanded=show
     model.banner=false
     if !show {flowPanel.ignoresMouseEvents=true}
+    if !show {model.resetSection()}
 }
 func fold() {
     model.dragTarget=false
@@ -491,14 +515,21 @@ func fold() {
 func track() {
     guard !hidden && !model.busy && !dialogActive else { return }
     model.expireBanner()
+    model.resetSection()
+    hitPanel.ignoresMouseEvents=hoverContext.overview
+    if hoverContext.overview {
+        if model.expanded {fold()}
+        flowPanel.ignoresMouseEvents=true
+        return
+    }
     let p=NSEvent.mouseLocation, r=hitPanel.frame
     let x=abs(p.x-r.midX), y=r.maxY-p.y
     // The surface touches the notch; its visible bounds are also its hit area.
     let overTrigger=y>=0 && y<=r.height+5 && x<r.width/2
     let overCard=model.expanded && x<model.contentWidth/2 && y>=r.height && y<=r.height+model.surfaceHeight
-    let overPreview=model.banner && x<model.contentWidth/2 && y>=r.height && y<=r.height+60
+    let overPreview=model.banner && x<model.previewWidth/2 && y>=r.height && y<=r.height+44
     flowPanel.ignoresMouseEvents = !overPreview && !overCard && !(overTrigger && y<=r.height)
-    switch interaction.update(now:ProcessInfo.processInfo.systemUptime,trigger:overTrigger,card:overCard || model.dragTarget || model.favoriteInteraction || model.resizing,expanded:model.expanded,dragging:NSEvent.pressedMouseButtons != 0) {
+    switch interaction.update(now:ProcessInfo.processInfo.systemUptime,trigger:overTrigger,card:overCard || model.dragTarget || model.favoriteInteraction || model.resizing || Date()<model.contentUntil,expanded:model.expanded,dragging:NSEvent.pressedMouseButtons != 0,hoverAllowed:hoverContext.allowed) {
     case .show: expand(true)
     case .hide: expand(false)
     case .none: break
@@ -510,6 +541,7 @@ func showPanel() {
 func restoreOverlay() {
     guard !hidden, !model.busy, !dialogActive else {return}
     positionPanel()
+    hoverContext.refresh()
     // Each Space and application set needs the floating windows ordered again.
     showPanel()
     interaction.restore(now:ProcessInfo.processInfo.systemUptime,expanded:model.expanded)
@@ -967,7 +999,9 @@ struct Wing:View {
                 else if m.fraction != nil && (!m.task.isEmpty || m.paused == nil) {ActivityGlyph(size:20)}
                 else if m.fraction != nil {SourceIcon(source:m.activeSource,size:20)}
                 else if m.banner, let latest=m.preview {SourceIcon(source:latest.source,size:20)}
-                else if !m.files.isEmpty {
+                else if m.hasNewContent && m.section == .favorites {
+                    Image(systemName:"bookmark.fill").font(.system(size:13,weight:.medium)).foregroundStyle(.mint)
+                } else if m.hasNewContent && !m.files.isEmpty {
                     Image(systemName:"tray.full.fill").font(.system(size:13,weight:.medium)).foregroundStyle(.mint)
                 } else {
                     Image(systemName:m.messages.isEmpty ? "bell.fill":"bell.badge.fill")
@@ -976,7 +1010,7 @@ struct Wing:View {
                 }
             }.frame(width:44)
             Color.clear.frame(width:m.gap)
-            Text(m.showingAppNotice && (m.banner || m.expanded) ? m.power : (m.plan?.countLabel ?? (m.fraction == nil ? (m.files.isEmpty ? m.power : "\(m.files.count) 项") : m.detail)))
+            Text(m.showingAppNotice && (m.banner || m.expanded) ? m.power : (m.plan?.countLabel ?? (m.fraction == nil ? (m.hasNewContent && m.shelf && !m.files.isEmpty ? "\(m.files.count) 项" : m.power) : m.detail)))
                 .font(.system(size:11,weight:.medium,design:.rounded)).monospacedDigit()
                 .foregroundStyle(m.plugged || m.hasActivity ? Color.mint:Color.white)
                 .frame(width:44)
@@ -1005,7 +1039,7 @@ struct NotchSlide:ViewModifier,Animatable {
     }
     func body(content:Content)->some View {
         let t=min(1.12,max(-0.08,progress))
-        let ratio=min(0.85,max(0.32,collapsedWidth/expandedWidth))
+        let ratio=min(1,max(0.32,collapsedWidth/expandedWidth))
         content
             .visualEffect { item,geometry in
                 item.offset(y:-geometry.size.height*(1-min(1,t)))
@@ -1018,15 +1052,14 @@ struct Cloud:View {
     @ObservedObject var m:Monitor
     @ObservedObject private var favorites = favoriteStore
     @ObservedObject private var devices = deviceWatcher
-    @Namespace private var tabGlass
     @State private var resizeStart: CGFloat?
     @Environment(\.accessibilityReduceMotion) var reduce
     @State private var expandedHeight:CGFloat=132
     var motion:Animation {reduce ? .easeOut(duration:0.14):.spring(response:0.52,dampingFraction:0.64,blendDuration:0.08)}
     func row(_ e:Entry) -> some View {
         JumpRow(source:e.source,title:e.text,details:e.details,snapshot:e.snapshot,notificationApp:e.notificationKey?.bundleIdentifier) {
-            VStack(alignment:.leading,spacing:2) {
-                Text(e.text).font(.system(size:13,weight:.medium)).lineLimit(1).truncationMode(.middle)
+            VStack(alignment:.leading,spacing:4) {
+                Text(e.text).font(.system(size:14,weight:.medium)).lineLimit(1).truncationMode(.middle)
                 HStack(spacing:6){
                     Text(e.snapshot != nil ? "预览截图":e.source.destination.label).lineLimit(1)
                     Text(e.time,style:.time).monospacedDigit()
@@ -1035,7 +1068,7 @@ struct Cloud:View {
         }
     }
     var heading:some View {
-        HStack(spacing:PanelGrid.gap) {
+        HStack(spacing:8) {
             Image(systemName:m.section == .favorites ? "bookmark" : (m.shelf ? "tray" : (m.visibleMessages.isEmpty ? (m.hasActivity ? "list.bullet":"bell"):"bell.fill")))
                 .font(.system(size:14,weight:.medium)).foregroundStyle(m.visibleMessages.isEmpty ? .white.opacity(0.72):Color.mint).frame(width:PanelGrid.slot)
             Text(m.section == .favorites ? "我的收藏" : (m.shelf ? "文件暂存" : (m.visibleMessages.isEmpty ? (m.hasActivity ? "任务进度":"暂无新通知"):(m.visibleMessages.first?.source.name ?? "通知")))).font(.system(size:14,weight:.semibold))
@@ -1047,12 +1080,6 @@ struct Cloud:View {
                 }
             }
             Spacer()
-            Button { actions.bridge() } label:{
-                HStack(spacing:4) {
-                    Image(systemName:"link")
-                    Text(m.connectionLabel)
-                }.font(.system(size:12)).foregroundStyle(.white.opacity(0.72)).frame(height:24).contentShape(Rectangle())
-            }.buttonStyle(QuietButton()).help("管理通知和 ChatGPT 连接")
         }.padding(.leading,PanelGrid.inset).padding(.trailing,PanelGrid.trailing).frame(height:24)
     }
     var activity:some View {
@@ -1117,9 +1144,9 @@ struct Cloud:View {
         }.font(.system(size:12,weight:.medium)).padding(.leading,PanelGrid.inset).padding(.trailing,PanelGrid.trailing)
     }
     var footer:some View {
-        HStack(spacing:10) {
-            Button {capture(false)} label:{Label("截图",systemImage:"viewfinder")}.help("选区截图 · ⌥⌘S")
-            Button {capture(true)} label:{Label("录屏",systemImage:"record.circle")}.help("选区录屏 · ⌥⌘R")
+        HStack(spacing:12) {
+            Button {capture(false)} label:{HStack(spacing:6){Image(systemName:"viewfinder").frame(width:PanelGrid.slot);Text("截图")}}.help("选区截图 · ⌥⌘S")
+            Button {capture(true)} label:{HStack(spacing:6){Image(systemName:"record.circle").frame(width:PanelGrid.slot);Text("录屏")}}.help("选区录屏 · ⌥⌘R")
             Button(action:m.toggle) {
                 HStack(spacing:5) {
                     Image(systemName:m.deadline != nil ? "pause.fill":(m.paused != nil ? "play.fill":"timer")).frame(width:PanelGrid.slot)
@@ -1133,35 +1160,10 @@ struct Cloud:View {
             Spacer()
             Button {actions.bridge()} label:{Image(systemName:"link").frame(width:24,height:28)}.help(m.connectionLabel+" · 管理通知连接").accessibilityLabel("管理通知连接")
             Button {NSApp.terminate(nil)} label:{Image(systemName:"power").frame(width:24,height:28)}.help("退出流体云").accessibilityLabel("退出流体云")
-        }.font(.system(size:11,weight:.medium)).foregroundStyle(.white.opacity(0.60)).buttonStyle(QuietButton()).padding(.horizontal,6).frame(height:30)
+        }.font(.system(size:12,weight:.medium)).foregroundStyle(.white.opacity(0.60)).buttonStyle(QuietButton()).padding(.horizontal,6).frame(height:34)
     }
     var sections:some View {
-        GlassEffectContainer(spacing:4) {
-            HStack(spacing:4) {
-                section("通知","bell",selected:m.section == .notifications){m.section = .notifications}
-                section("暂存","tray",selected:m.shelf){m.section = .shelf}
-                section("收藏","bookmark",selected:m.section == .favorites){m.section = .favorites}
-            }.padding(4).glassEffect(.clear,in:.capsule)
-        }.frame(maxWidth:.infinity)
-    }
-    func section(_ title:String,_ symbol:String,selected:Bool,action:@escaping ()->Void)->some View {
-        Button(action:action) {
-            HStack(spacing:7) {
-                Image(systemName:symbol).foregroundStyle(selected ? Color.mint:Color.white.opacity(0.5))
-                Text(title)
-            }.font(.system(size:12,weight:selected ? .semibold:.medium)).padding(.horizontal,17).frame(height:34)
-                .foregroundStyle(selected ? Color.white:Color.white.opacity(0.5))
-                .background {
-                    if selected {
-                        Capsule().fill(.white.opacity(0.08))
-                            .glassEffect(.regular.interactive(),in:.capsule)
-                            .glassEffectID("selection",in:tabGlass)
-                            .allowsHitTesting(false)
-                    }
-                }
-                .animation(reduce ? nil:.spring(response:0.32,dampingFraction:0.72),value:m.section)
-                .contentShape(Capsule())
-        }.buttonStyle(.plain).accessibilityAddTraits(selected ? .isSelected:[])
+        FluidTabs(selection:$m.section).frame(maxWidth:.infinity)
     }
     var shelfContent:some View {
         VStack(spacing:8) {
@@ -1172,7 +1174,7 @@ struct Cloud:View {
                         .symbolEffect(.bounce,value:m.dragTarget && !reduce)
                     Text(m.dragTarget ? "松手暂存":"拖入文件")
                         .font(.system(size:13,weight:.medium))
-                }.frame(maxWidth:.infinity).frame(height:92)
+                }.frame(maxWidth:.infinity).frame(height:110)
             } else {
                 ScrollView {
                     LazyVGrid(columns:[GridItem(.flexible(),spacing:6),GridItem(.flexible(),spacing:6)],spacing:6) {
@@ -1216,8 +1218,13 @@ struct Cloud:View {
             if !m.fileFeedback.isEmpty && !m.fileFeedback.hasPrefix("已暂存") {
                 Text(m.fileFeedback).font(.system(size:10)).foregroundStyle(.white.opacity(0.6)).frame(maxWidth:.infinity,alignment:.leading)
             }
-        }.padding(.horizontal,6)
-            .background(RoundedRectangle(cornerRadius:18,style:.continuous).fill(m.dragTarget ? Color.mint.opacity(0.10):Color.clear))
+        }.padding(12)
+            .background(RoundedRectangle(cornerRadius:18,style:.continuous).fill(.mint.opacity(m.dragTarget ? 0.12 : 0.035)))
+            .overlay {
+                if m.files.isEmpty || m.dragTarget {
+                    RoundedRectangle(cornerRadius:18,style:.continuous).strokeBorder(.mint.opacity(m.dragTarget ? 0.6:0.22),style:StrokeStyle(lineWidth:1,dash:[4,5])).allowsHitTesting(false)
+                }
+            }
             .animation(motion,value:m.dragTarget)
     }
     var notificationContent:some View {
@@ -1234,7 +1241,7 @@ struct Cloud:View {
                     heading
                     VStack(spacing:0) {
                         ForEach(m.visibleMessages){entry in
-                            row(entry).frame(height:44)
+                            row(entry).frame(height:56)
                         }
                     }.padding(.leading,PanelGrid.inset).padding(.trailing,PanelGrid.trailing)
                 } else if !m.hasActivity && devices.connected.isEmpty {
@@ -1246,13 +1253,13 @@ struct Cloud:View {
         }
     }
     var content:some View {
-        VStack(spacing:16) {
+        VStack(spacing:20) {
             sections
             if m.section == .favorites {FavoritesView(store:favorites,interacting:Binding(get:{m.favoriteInteraction},set:{m.favoriteInteraction=$0}),requestKeyboard:{NSApp.activate(ignoringOtherApps:true);flowPanel.makeKeyAndOrderFront(nil)},owner:flowPanel)}
             else if m.shelf {shelfContent}
             else {CompactScrollView {notificationContent}}
             footer
-        }.padding(.horizontal,18).padding(.top,16).padding(.bottom,12)
+        }.padding(.horizontal,24).padding(.top,36).padding(.bottom,20)
         .animation(motion,value:m.messages.count)
         .animation(motion,value:m.hasActivity)
         .animation(motion,value:m.files.count)
@@ -1268,11 +1275,12 @@ struct Cloud:View {
             .help("拖动调整宽度")
     }
     var body:some View {
+        let width=m.expanded ? m.contentWidth:m.previewWidth
         ZStack(alignment:.top) {
             Color.clear
             // One surface stays alive through banner, expansion and rapid reversals.
             ZStack(alignment:.top) {
-                content.fixedSize(horizontal:false,vertical:true)
+                content.frame(width:m.contentWidth).fixedSize(horizontal:false,vertical:true)
                     .onGeometryChange(for:CGFloat.self){$0.size.height} action:{expandedHeight=$0}
                     .opacity(m.expanded ? 1:0)
                     .blur(radius:reduce || m.expanded ? 0:3)
@@ -1280,17 +1288,24 @@ struct Cloud:View {
                     .allowsHitTesting(m.expanded)
                     .accessibilityHidden(!m.expanded)
                 if let e=m.preview {
-                    row(e).padding(.leading,15+PanelGrid.inset).padding(.trailing,15+PanelGrid.trailing).frame(height:60)
+                    Button {e.source.open(e.text,details:e.details,notificationApp:e.notificationKey?.bundleIdentifier)} label:{
+                        HStack(spacing:8) {
+                            SourceIcon(source:e.source,size:20)
+                            Text(e.text).font(.system(size:12,weight:.medium)).lineLimit(1).truncationMode(.tail)
+                            Spacer(minLength:0)
+                            Image(systemName:"chevron.right").font(.system(size:9,weight:.semibold)).foregroundStyle(.secondary)
+                        }.padding(.horizontal,16).padding(.top,8).frame(width:m.previewWidth,height:44)
+                    }.buttonStyle(.plain)
                         .opacity(m.expanded ? 0:1).allowsHitTesting(!m.expanded && m.banner)
                         .accessibilityHidden(m.expanded || !m.banner)
                 }
-            }.frame(width:m.contentWidth,height:m.expanded ? expandedHeight:60,alignment:.top)
-                .modifier(LiquidSurface())
+            }.frame(width:width,height:m.expanded ? expandedHeight:44,alignment:.top)
+                .modifier(LiquidSurface(neckWidth:m.neckWidth))
                 .overlay(alignment:.leading){if m.expanded {resizeEdge(true)}}
                 .overlay(alignment:.trailing){if m.expanded {resizeEdge(false)}}
                 .onGeometryChange(for:CGFloat.self){$0.size.height} action:{m.surfaceHeight=$0}
                 .onDrop(of:[UTType.fileURL.identifier,UTType.url.identifier,UTType.plainText.identifier],delegate:FileDrop(m:m))
-                .modifier(NotchSlide(progress:reduce ? 1:(m.expanded || m.banner ? 1:0),collapsedWidth:m.triggerWidth,expandedWidth:m.contentWidth))
+                .modifier(NotchSlide(progress:reduce ? 1:(m.expanded || m.banner ? 1:0),collapsedWidth:m.triggerWidth,expandedWidth:width))
                 .opacity(reduce && !m.expanded && !m.banner ? 0:1)
                 .allowsHitTesting(m.expanded || m.banner)
                 .accessibilityHidden(!m.expanded && !m.banner)
@@ -1509,6 +1524,7 @@ NSWorkspace.shared.notificationCenter.addObserver(forName:NSWorkspace.didActivat
     guard let running=note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
           let id=running.bundleIdentifier else {return}
     model.finishVisit(id)
+    hoverContext.browser=HoverPolicy.browser(id)
     restoreOverlay()
 }
 NSWorkspace.shared.notificationCenter.addObserver(forName:NSWorkspace.didLaunchApplicationNotification,object:nil,queue:.main){_ in
@@ -1529,4 +1545,7 @@ let trackingTimer=Timer(timeInterval:0.025,repeats:true){_ in
     track()
 }
 RunLoop.main.add(trackingTimer,forMode:.common)
+hoverContext.refresh()
+let contextTimer=Timer(timeInterval:0.15,repeats:true){_ in hoverContext.refresh()}
+RunLoop.main.add(contextTimer,forMode:.common)
 app.run()

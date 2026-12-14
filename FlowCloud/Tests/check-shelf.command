@@ -9,6 +9,13 @@ trap 'rm -r "$d"' EXIT
     cat <<'SWIFT'
 let model=Monitor()
 let width=model.contentWidth
+precondition(model.previewWidth<=model.triggerWidth)
+let now=Date()
+model.receivedContent(.favorites,now:now)
+model.resetSection(now:now.addingTimeInterval(4.9))
+precondition(model.section == .favorites)
+model.resetSection(now:now.addingTimeInterval(5))
+precondition(model.section == .notifications)
 model.section = .shelf
 precondition(model.contentWidth==width)
 model.section = .favorites

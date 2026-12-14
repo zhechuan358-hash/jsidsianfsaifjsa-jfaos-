@@ -154,6 +154,7 @@ enum FavoriteParser {
 @MainActor final class FavoriteStore: ObservableObject {
     @Published private(set) var items: [Favorite] = []
     @Published var feedback = ""
+    var onAdd: (() -> Void)?
     private let file: URL
     private var tasks: [UUID: Task<Void, Never>] = [:]
     init(file: URL = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support/FlowCloud/favorites.json")) {
@@ -185,6 +186,7 @@ enum FavoriteParser {
         items.insert(item, at: 0)
         guard save() else { items.removeAll { $0.id == item.id }; return nil }
         feedback = ""
+        onAdd?()
         if fetch { refresh(item.id) }
         return item.id
     }
