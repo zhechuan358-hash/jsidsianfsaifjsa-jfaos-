@@ -6,8 +6,8 @@ if pgrep -x FlowCloud >/dev/null; then
     exit 1
 fi
 source_app="$PWD/FlowCloud.app"
-if [[ ! -d "$source_app" ]]; then source_app="$PWD/Release/FlowCloud.app"; fi
-[[ -d "$source_app" && -d BrowserExtension ]] || { echo "请先完整解压安装包。"; exit 1; }
+if [[ ! -x "$source_app/Contents/Resources/FlowCloudBrowserHost" ]]; then source_app="$PWD/Release/FlowCloud.app"; fi
+[[ -x "$source_app/Contents/MacOS/FlowCloud" && -x "$source_app/Contents/Resources/FlowCloudBrowserHost" && -d BrowserExtension ]] || { echo "未找到新版应用，请先构建或完整解压安装包。"; exit 1; }
 destination="$HOME/Applications/FlowCloud.app"
 extension_dir="$HOME/Library/Application Support/FlowCloud/BrowserExtension"
 mkdir -p "$HOME/Applications" "$extension_dir"
