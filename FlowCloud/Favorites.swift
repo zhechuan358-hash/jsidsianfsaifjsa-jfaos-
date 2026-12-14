@@ -275,7 +275,7 @@ struct FavoritesView: View {
                                 }
                         }
                     }
-                }.frame(height: CGFloat(min(3, store.items.count)) * 78 - 6).scrollBounceBehavior(.basedOnSize)
+                }.frame(height: CGFloat(min(3, store.items.count)) * 78 - 6).scrollBounceBehavior(.basedOnSize).thinScrollBar()
             }
             if !store.feedback.isEmpty {
                 Text(store.feedback).font(.system(size:10)).foregroundStyle(.white.opacity(0.5)).frame(maxWidth:.infinity,alignment:.leading)
@@ -327,7 +327,7 @@ struct FavoritesView: View {
                 Text(item.source + (item.author.isEmpty ? "" : " · " + item.author)).font(.caption).foregroundStyle(.secondary)
                 ScrollView {
                     Text(item.summary.isEmpty ? item.raw : item.summary).font(.system(size: 13)).frame(maxWidth: .infinity, alignment: .leading).textSelection(.enabled)
-                }.frame(maxHeight: 240)
+                }.frame(maxHeight: 240).thinScrollBar()
                 if !item.message.isEmpty { Text(item.message).font(.caption).foregroundStyle(.secondary) }
                 HStack {
                     Button("复制内容") { copy(item.summary.isEmpty ? item.raw : item.title + "\n\n" + item.summary) }

@@ -51,6 +51,19 @@ model.clearVisibleNotifications()
 precondition(model.messages.count==2 && model.messages.allSatisfy{$0.notificationKey?.bundleIdentifier==wechat.bundleIdentifier})
 model.clearVisibleNotifications()
 precondition(model.messages.isEmpty && model.preview==nil && !model.banner)
+model.alert("任务完成")
+precondition((2.8...3.1).contains(model.until.timeIntervalSinceNow))
+model.expireBanner(now:model.until.addingTimeInterval(-0.001))
+precondition(model.banner)
+model.expireBanner(now:model.until)
+precondition(!model.banner && model.messages.count==1)
+model.alert("蓝牙已连接",ephemeral:true)
+precondition((2.8...3.1).contains(model.until.timeIntervalSinceNow) && model.transient != nil)
+model.expireBanner(now:model.until)
+precondition(!model.banner && model.transient==nil && model.messages.count==1)
+model.task="导出"
+model.paused=90
+precondition(model.focusDetail=="01:30")
 print("Source resolution, deduplication, per-app display, activation acknowledgment and idle state passed")
 SWIFT
 } > "$d/main.swift"

@@ -282,12 +282,19 @@ final class Monitor: ObservableObject {
     var activeSource:Source {
         task.isEmpty ? Source(.detail,"timer",.orange):jobSource
     }
+    var focusDetail:String {
+        let seconds=Int(ceil(max(0,paused ?? deadline?.timeIntervalSinceNow ?? 1500)))
+        return String(format:"%02d:%02d",seconds/60,seconds%60)
+    }
+    func expireBanner(now:Date=Date()) {
+        if banner && now>=until {banner=false}
+    }
     func alert(_ text:String,_ source:Source=Source(),_ details:String="",snapshot:Data?=nil, ephemeral:Bool=false,notificationKey:NotificationKey?=nil) {
         let item=Entry(text:text,source:source,details:details,snapshot:snapshot,notificationKey:notificationKey)
         if ephemeral || source.destination == .battery {
             guard !expanded, !banner || transient != nil else {return}
             transient=item
-            until=Date().addingTimeInterval(2)
+            until=Date().addingTimeInterval(3)
             banner=true
             return
         }
@@ -304,7 +311,7 @@ final class Monitor: ObservableObject {
             }
         }
         banner = !expanded
-        until = Date().addingTimeInterval(5)
+        until = Date().addingTimeInterval(3)
     }
     func refresh() {
         let now = Date()
@@ -339,7 +346,7 @@ final class Monitor: ObservableObject {
         }
         if let end = deadline, end <= now { deadline = nil; alert("专注完成",Source(.detail,"timer",.orange),"本次专注已完成 25 分钟。") }
         fraction = nil
-        if until <= now && banner {banner=false}
+        expireBanner(now:now)
         if !task.isEmpty {
             title = task; detail = "\(percent)%"; fraction = Double(percent)/100
         } else if let left = paused ?? deadline?.timeIntervalSinceNow {
@@ -483,14 +490,14 @@ func fold() {
 }
 func track() {
     guard !hidden && !model.busy && !dialogActive else { return }
+    model.expireBanner()
     let p=NSEvent.mouseLocation, r=hitPanel.frame
     let x=abs(p.x-r.midX), y=r.maxY-p.y
-    // Keep the bridge between the notch and the detached glass live.
+    // The surface touches the notch; its visible bounds are also its hit area.
     let overTrigger=y>=0 && y<=r.height+5 && x<r.width/2
-    let overCard=model.expanded && x<model.contentWidth/2 && y>=r.height && y<=r.height+8+model.surfaceHeight
-    let overPreview=model.banner && x<model.contentWidth/2 && y>=r.height+8 && y<=r.height+68
-    flowPanel.ignoresMouseEvents = !overPreview && !(overCard && y>=r.height+8) && !(overTrigger && y<=r.height)
-    if overPreview { model.until=max(model.until,Date().addingTimeInterval(2)) }
+    let overCard=model.expanded && x<model.contentWidth/2 && y>=r.height && y<=r.height+model.surfaceHeight
+    let overPreview=model.banner && x<model.contentWidth/2 && y>=r.height && y<=r.height+60
+    flowPanel.ignoresMouseEvents = !overPreview && !overCard && !(overTrigger && y<=r.height)
     switch interaction.update(now:ProcessInfo.processInfo.systemUptime,trigger:overTrigger,card:overCard || model.dragTarget || model.favoriteInteraction || model.resizing,expanded:model.expanded,dragging:NSEvent.pressedMouseButtons != 0) {
     case .show: expand(true)
     case .hide: expand(false)
@@ -1001,7 +1008,7 @@ struct NotchSlide:ViewModifier,Animatable {
         let ratio=min(0.85,max(0.32,collapsedWidth/expandedWidth))
         content
             .visualEffect { item,geometry in
-                item.offset(y:-(geometry.size.height+9)*(1-t))
+                item.offset(y:-geometry.size.height*(1-min(1,t)))
             }
             .scaleEffect(x:ratio+(1-ratio)*t,y:1,anchor:.top)
             .opacity(min(1,max(0,t*5)))
@@ -1056,7 +1063,7 @@ struct Cloud:View {
                         HStack {
                             Text(plan.title).font(.system(size:13,weight:.semibold)).lineLimit(1).truncationMode(.middle)
                             Spacer(minLength:6)
-                            ActivityGlyph(size:19)
+                            ActivityGlyph(size:19,active:m.expanded)
                             Text(plan.countLabel).monospacedDigit().foregroundStyle(.mint)
                         }
                         Text(plan.steps[plan.current]).lineLimit(1)
@@ -1074,7 +1081,7 @@ struct Cloud:View {
                     HStack(spacing:6) {
                         Text("ChatGPT")
                         Spacer(minLength:4)
-                        ActivityGlyph(size:19)
+                        ActivityGlyph(size:19,active:m.expanded)
                         Text("正在处理").foregroundStyle(.mint).lineLimit(1)
                     }
                 }
@@ -1086,7 +1093,7 @@ struct Cloud:View {
                             HStack {
                                 Text(m.title).lineLimit(1)
                                 Spacer()
-                                ActivityGlyph(size:19,active:!m.task.isEmpty || m.paused == nil)
+                                ActivityGlyph(size:19,active:m.expanded && (!m.task.isEmpty || m.paused == nil))
                                 Text(m.detail).monospacedDigit().foregroundStyle(.mint)
                             }
                             ProgressView(value:m.fraction ?? 0).progressViewStyle(.linear).tint(.mint)
@@ -1098,17 +1105,25 @@ struct Cloud:View {
                     }
                 }
             }
+            if !m.task.isEmpty && (m.deadline != nil || m.paused != nil) {
+                JumpRow(source:Source(.detail,"timer",.orange),title:m.paused == nil ? "专注中":"已暂停",details:"本轮专注剩余 "+m.focusDetail,iconSize:26) {
+                    HStack {
+                        Text(m.paused == nil ? "专注中":"已暂停")
+                        Spacer()
+                        Text(m.focusDetail).monospacedDigit().foregroundStyle(.mint)
+                    }
+                }
+            }
         }.font(.system(size:12,weight:.medium)).padding(.leading,PanelGrid.inset).padding(.trailing,PanelGrid.trailing)
     }
     var footer:some View {
         HStack(spacing:10) {
             Button {capture(false)} label:{Label("截图",systemImage:"viewfinder")}.help("选区截图 · ⌥⌘S")
             Button {capture(true)} label:{Label("录屏",systemImage:"record.circle")}.help("选区录屏 · ⌥⌘R")
-            Rectangle().fill(.white.opacity(0.12)).frame(width:1,height:14)
             Button(action:m.toggle) {
                 HStack(spacing:5) {
                     Image(systemName:m.deadline != nil ? "pause.fill":(m.paused != nil ? "play.fill":"timer")).frame(width:PanelGrid.slot)
-                    Text(m.deadline != nil || m.paused != nil ? m.detail : "专注").monospacedDigit()
+                    Text(m.deadline != nil || m.paused != nil ? m.focusDetail : "专注").monospacedDigit()
                 }
                     .frame(height:26).contentShape(Rectangle())
             }.help(m.deadline != nil ? "暂停专注":(m.paused != nil ? "继续专注":"专注 25 分钟"))
@@ -1121,23 +1136,26 @@ struct Cloud:View {
         }.font(.system(size:11,weight:.medium)).foregroundStyle(.white.opacity(0.60)).buttonStyle(QuietButton()).padding(.horizontal,6).frame(height:30)
     }
     var sections:some View {
-        HStack(spacing:7) {
-            section("通知","bell",selected:m.section == .notifications){m.section = .notifications}
-            section("暂存","tray",selected:m.shelf){m.section = .shelf}
-            section("收藏","bookmark",selected:m.section == .favorites){m.section = .favorites}
-        }.frame(maxWidth:.infinity,alignment:.leading)
+        GlassEffectContainer(spacing:4) {
+            HStack(spacing:4) {
+                section("通知","bell",selected:m.section == .notifications){m.section = .notifications}
+                section("暂存","tray",selected:m.shelf){m.section = .shelf}
+                section("收藏","bookmark",selected:m.section == .favorites){m.section = .favorites}
+            }.padding(4).glassEffect(.clear,in:.capsule)
+        }.frame(maxWidth:.infinity)
     }
     func section(_ title:String,_ symbol:String,selected:Bool,action:@escaping ()->Void)->some View {
         Button(action:action) {
             HStack(spacing:7) {
-                Image(systemName:symbol).foregroundStyle(selected ? Color.white:Color.white.opacity(0.5))
+                Image(systemName:symbol).foregroundStyle(selected ? Color.mint:Color.white.opacity(0.5))
                 Text(title)
             }.font(.system(size:12,weight:selected ? .semibold:.medium)).padding(.horizontal,17).frame(height:34)
                 .foregroundStyle(selected ? Color.white:Color.white.opacity(0.5))
                 .background {
                     if selected {
-                        Capsule().fill(Color(red:0.17,green:0.34,blue:1))
-                            .matchedGeometryEffect(id:"selection",in:tabGlass)
+                        Capsule().fill(.white.opacity(0.08))
+                            .glassEffect(.regular.interactive(),in:.capsule)
+                            .glassEffectID("selection",in:tabGlass)
                             .allowsHitTesting(false)
                     }
                 }
@@ -1186,7 +1204,7 @@ struct Cloud:View {
                                 .help(url.lastPathComponent+" · 拖出使用，右键移除")
                         }
                     }
-                }.frame(height:CGFloat(min(2,(m.files.count+1)/2))*56-6).scrollBounceBehavior(.basedOnSize)
+                }.frame(height:CGFloat(min(2,(m.files.count+1)/2))*56-6).scrollBounceBehavior(.basedOnSize).thinScrollBar()
             }
             if !m.files.isEmpty {
                 HStack {
@@ -1198,42 +1216,41 @@ struct Cloud:View {
             if !m.fileFeedback.isEmpty && !m.fileFeedback.hasPrefix("已暂存") {
                 Text(m.fileFeedback).font(.system(size:10)).foregroundStyle(.white.opacity(0.6)).frame(maxWidth:.infinity,alignment:.leading)
             }
-        }.padding(10)
-            .background(RoundedRectangle(cornerRadius:18,style:.continuous).fill(.mint.opacity(m.dragTarget ? 0.10:0.025)))
-            .overlay(RoundedRectangle(cornerRadius:18,style:.continuous).strokeBorder(.mint.opacity(m.dragTarget ? 0.65:0.12),style:StrokeStyle(lineWidth:1,dash:m.files.isEmpty ? [4,4]:[])))
+        }.padding(.horizontal,6)
+            .background(RoundedRectangle(cornerRadius:18,style:.continuous).fill(m.dragTarget ? Color.mint.opacity(0.10):Color.clear))
             .animation(motion,value:m.dragTarget)
     }
-    var content:some View {
+    var notificationContent:some View {
         VStack(spacing:14) {
-            sections
-            if m.section == .favorites {FavoritesView(store:favorites,interacting:Binding(get:{m.favoriteInteraction},set:{m.favoriteInteraction=$0}),requestKeyboard:{NSApp.activate(ignoringOtherApps:true);flowPanel.makeKeyAndOrderFront(nil)},owner:flowPanel)}
-            else if m.shelf {shelfContent}
-            else {
                 if m.hasActivity { activity }
                 if !devices.connected.isEmpty {
-                    HStack(spacing:8) {
-                        ForEach(devices.connected.prefix(3)) {device in
+                    VStack(spacing:6) {
+                        ForEach(devices.connected) {device in
                             DeviceBadge(device:device)
                         }
                     }.frame(maxWidth:.infinity,alignment:.leading)
                 }
                 if !m.visibleMessages.isEmpty {
                     heading
-                    ScrollView {
-                        VStack(spacing:0) {
-                            ForEach(m.visibleMessages){entry in
-                                row(entry).frame(height:44)
-                            }
-                        }.padding(.leading,PanelGrid.inset).padding(.trailing,PanelGrid.trailing)
-                    }.frame(height:CGFloat(min(m.showingAppNotice ? 3 : (m.plan != nil ? 1 : (m.hasActivity ? 2:3)),m.visibleMessages.count))*44).scrollBounceBehavior(.basedOnSize)
+                    VStack(spacing:0) {
+                        ForEach(m.visibleMessages){entry in
+                            row(entry).frame(height:44)
+                        }
+                    }.padding(.leading,PanelGrid.inset).padding(.trailing,PanelGrid.trailing)
                 } else if !m.hasActivity && devices.connected.isEmpty {
                     VStack(spacing:9) {
                         Image(systemName:"bell").font(.system(size:24,weight:.light)).foregroundStyle(.white.opacity(0.4))
                         Text("暂无通知").font(.system(size:12)).foregroundStyle(.white.opacity(0.55))
                     }.frame(maxWidth:.infinity).frame(height:82)
                 }
-            }
-            Rectangle().fill(.white.opacity(0.08)).frame(height:0.5)
+        }
+    }
+    var content:some View {
+        VStack(spacing:16) {
+            sections
+            if m.section == .favorites {FavoritesView(store:favorites,interacting:Binding(get:{m.favoriteInteraction},set:{m.favoriteInteraction=$0}),requestKeyboard:{NSApp.activate(ignoringOtherApps:true);flowPanel.makeKeyAndOrderFront(nil)},owner:flowPanel)}
+            else if m.shelf {shelfContent}
+            else {CompactScrollView {notificationContent}}
             footer
         }.padding(.horizontal,18).padding(.top,16).padding(.bottom,12)
         .animation(motion,value:m.messages.count)
@@ -1273,13 +1290,12 @@ struct Cloud:View {
                 .overlay(alignment:.trailing){if m.expanded {resizeEdge(false)}}
                 .onGeometryChange(for:CGFloat.self){$0.size.height} action:{m.surfaceHeight=$0}
                 .onDrop(of:[UTType.fileURL.identifier,UTType.url.identifier,UTType.plainText.identifier],delegate:FileDrop(m:m))
-                .modifier(NotchSlide(progress:reduce ? 1:(m.expanded || m.banner ? 1:0),collapsedWidth:m.gap,expandedWidth:m.contentWidth))
+                .modifier(NotchSlide(progress:reduce ? 1:(m.expanded || m.banner ? 1:0),collapsedWidth:m.triggerWidth,expandedWidth:m.contentWidth))
                 .opacity(reduce && !m.expanded && !m.banner ? 0:1)
                 .allowsHitTesting(m.expanded || m.banner)
                 .accessibilityHidden(!m.expanded && !m.banner)
         }
 
-        .padding(.top,8)
         .clipped()
         .animation(motion,value:m.expanded)
         .animation(motion,value:m.banner)
