@@ -15,4 +15,5 @@ cat > "$dir/Info.plist" <<'END'
 </dict></plist>
 END
 codesign --force --sign - FlowCloud.app
+if [[ ${BUILD_ONLY:-0} == 1 ]]; then exit 0; fi
 open FlowCloud.app || exec "$dir/MacOS/FlowCloud"
