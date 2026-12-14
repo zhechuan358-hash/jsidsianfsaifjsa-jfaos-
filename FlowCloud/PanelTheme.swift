@@ -3,8 +3,8 @@ import SwiftUI
 extension Color {
     static let cloudAccent = Color(nsColor: NSColor(name: nil) { appearance in
         appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
-            ? NSColor(red: 0.45, green: 0.89, blue: 0.76, alpha: 1)
-            : NSColor(red: 0.06, green: 0.43, blue: 0.34, alpha: 1)
+            ? NSColor.white
+            : NSColor(white:0.16,alpha:1)
     })
 }
 

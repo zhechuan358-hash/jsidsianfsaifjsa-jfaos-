@@ -25,9 +25,11 @@ struct Snapshot: View {
         }.padding(.horizontal,24).padding(.bottom,24).frame(width:520,alignment:.top).background(light ? Color(white:0.88):Color(white:0.12))
     }
 }
-for (name,section,light) in [("转换-暗",PanelSection.conversion,false),("转换-亮",.conversion,true),("审美-暗",.aesthetics,false),("审美-亮",.aesthetics,true),("通知-暗",.notifications,false),("最小宽度-暗",.conversion,false),("拖入-暗",.conversion,false),("审美有图-暗",.aesthetics,false),("转换有文件-暗",.conversion,false),("任务步骤-暗",.notifications,false)] {
+for (name,section,light) in [("转换-暗",PanelSection.conversion,false),("转换-亮",.conversion,true),("审美-暗",.aesthetics,false),("审美-亮",.aesthetics,true),("通知-暗",.notifications,false),("最小宽度-暗",.conversion,false),("拖入-暗",.conversion,false),("审美有图-暗",.aesthetics,false),("转换有文件-暗",.conversion,false),("任务步骤-暗",.notifications,false),("通知设备-亮",.notifications,true),("通知设备-暗",.notifications,false)] {
     model.preferredWidth=name.hasPrefix("最小宽度") ? 340:nil
     model.paused=nil
+    model.reportedTasks=[]
+    deviceWatcher.connected=[]
     if name.hasPrefix("最小宽度") {model.paused=1500}
     UserDefaults.standard.set(light,forKey:"lightAppearance")
     model.section=section
@@ -45,11 +47,14 @@ for (name,section,light) in [("转换-暗",PanelSection.conversion,false),("转�
     if name.hasPrefix("任务步骤") {
         model.reportedTasks=[ReportedTask(id:"preview",client:"TRAE",plan:StagePlan("FlowCloud 体验优化\n2\n界面与层级\n验证拖入和拖出\n构建与同步\n")!,file:fixtureDirectory.appendingPathComponent("preview.task"))]
     }
+    if name.hasPrefix("通知设备") {deviceWatcher.connected=[ConnectedDevice(id:"fixture-mouse",name:"LOGI M240 B",symbol:"computermouse.fill")]}
     let host=NSHostingView(rootView:Snapshot(section:section,light:light))
     host.frame=NSRect(x:0,y:0,width:520,height:420)
     let window=NSWindow(contentRect:host.frame,styleMask:.borderless,backing:.buffered,defer:false)
     window.appearance=NSAppearance(named:light ? .aqua:.darkAqua)
     window.contentView=host
+    host.layoutSubtreeIfNeeded()
+    RunLoop.main.run(until:Date().addingTimeInterval(0.7))
     host.layoutSubtreeIfNeeded()
     let fitting=host.fittingSize
     host.frame=NSRect(x:0,y:0,width:520,height:fitting.height)
@@ -68,6 +73,14 @@ UserDefaults.standard.removeObject(forKey:"lightAppearance")
     aesthetic=directory/'Aesthetics.swift'
     aesthetic.write_text((root/'Aesthetics.swift').read_text().replace('AestheticStore()}','AestheticStore(directory:fixtureDirectory.appendingPathComponent("images"))}'))
     files.remove('Aesthetics.swift')
+    devices=directory/'DeviceConnections.swift'
+    devices.write_text((root/'DeviceConnections.swift').read_text().replace('@Published private(set) var connected:', '@Published var connected:').replace('@State private var arrived = false','@State private var arrived = true'))
+    files.remove('DeviceConnections.swift')
+    frozen=[]
+    for name in files:
+        file=directory/name
+        file.write_bytes((root/name).read_bytes())
+        frozen.append(str(file))
     executable=directory/'render'
-    subprocess.run(['swiftc','-module-cache-path','/tmp/flowModules','-O',str(swift),str(aesthetic),*[str(root/name) for name in files],'-o',str(executable)],check=True)
+    subprocess.run(['swiftc','-module-cache-path','/tmp/flowModules','-Onone',str(swift),str(aesthetic),str(devices),*frozen,'-o',str(executable)],check=True)
     subprocess.run([str(executable),str(directory),str(root.parent)],check=True)

@@ -79,7 +79,7 @@ struct DeviceConnectionView: View {
             }
             RoundedRectangle(cornerRadius: 20).fill(LinearGradient(colors: [.white, Color(white: 0.92), Color(white: 0.7)], startPoint: .topLeading, endPoint: .bottomTrailing))
                 .overlay(alignment: .top) { Capsule().fill(.black.opacity(0.13)).frame(height: 1).padding(.horizontal, 8).padding(.top, 3) }
-                .overlay { Circle().fill(event.connected ? Color.mint : .gray).frame(width: 3, height: 3).offset(y: -3).opacity(motion.status) }
+                .overlay { Circle().fill(event.connected ? Color.white : .gray).frame(width: 3, height: 3).offset(y: -3).opacity(motion.status) }
                 .frame(width: 98, height: 52).offset(y: 29)
         }.scaleEffect(0.72 + 0.28 * motion.arrival).offset(y: 14 * (1 - motion.arrival))
     }
@@ -98,7 +98,7 @@ struct DeviceConnectionView: View {
                 VStack(spacing: 4) {
                     Text(event.device.name).font(.system(size: 13, weight: .semibold)).lineLimit(1)
                     HStack(spacing: 5) {
-                        Circle().fill(event.connected ? Color.mint : .gray).frame(width: 4, height: 4)
+                        Circle().fill(event.connected ? Color.primary : .gray).frame(width: 4, height: 4)
                         Text(event.preview ? "动效预览" : (event.connected ? "已连接" : "已断开"))
                     }.font(.system(size: 11)).foregroundStyle(Color.primary.opacity(0.55))
                 }.opacity(motion.status).offset(y: 5 * (1 - motion.status))

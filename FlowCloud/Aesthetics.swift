@@ -181,30 +181,46 @@ let aestheticStore=MainActor.assumeIsolated {AestheticStore()}
 
 struct AestheticsView: View {
     @ObservedObject var store: AestheticStore
+    let owner:NSWindow
     let requestKeyboard: () -> Void
     @Binding var interacting: Bool
     var dropping = false
     @State private var draft=""
+    @State private var enteringLink=false
     @FocusState private var editing: Bool
+    private func chooseImages() {
+        interacting=true
+        requestKeyboard()
+        let panel=NSOpenPanel();panel.allowsMultipleSelection=true;panel.canChooseDirectories=false
+        panel.allowedContentTypes=[.image];panel.prompt="上传图片"
+        panel.beginSheetModal(for:owner) {response in
+            if response == .OK {panel.urls.forEach(store.importFile)}
+            interacting=false
+        }
+    }
+    private func addLink() {
+        store.add(draft)
+        if store.feedback.isEmpty {draft="";enteringLink=false;editing=false}
+    }
     var body: some View {
         VStack(spacing:16) {
-            HStack(spacing:8) {
-                Image(systemName:"link").foregroundStyle(.secondary).frame(width:24)
-                TextField("粘贴图片或网页链接",text:$draft).textFieldStyle(.plain).focused($editing)
-                    .onSubmit {store.add(draft);draft=""}
-                    .simultaneousGesture(TapGesture().onEnded {requestKeyboard();editing=true})
-                Button {if let raw=NSPasteboard.general.string(forType:.string) {store.add(raw)}} label:{Image(systemName:"doc.on.clipboard")}.help("收藏剪贴板图片链接")
-                Button {store.add(draft);draft=""} label:{Image(systemName:"plus")}.help("添加审美收藏")
-            }.font(.system(size:12)).buttonStyle(QuietButton()).frame(height:36)
+            if enteringLink {
+                HStack(spacing:8) {
+                    TextField("图片或网页链接",text:$draft).textFieldStyle(.plain).focused($editing).onSubmit(addLink)
+                    Button("添加",action:addLink)
+                    Button("取消") {enteringLink=false;editing=false}
+                }.font(.system(size:12)).buttonStyle(QuietButton()).frame(height:32)
+            }
             if store.items.isEmpty {
                 DropWell(active:dropping) {
-                    VStack(spacing:14) {
+                    VStack(spacing:16) {
                         DropArtwork(images:true,active:dropping)
-                        VStack(spacing:6) {
-                            Text(dropping ? "松手收集图片":"把喜欢的图收在这里").font(.system(size:14,weight:.medium))
-                            Text("拖入图片或链接 · 收藏后可拖出使用").font(.system(size:11)).foregroundStyle(.secondary)
+                        VStack(spacing:8) {
+                            Text(dropping ? "松手收集图片":"拖入图片，收集灵感").font(.system(size:14,weight:.medium))
+                            Text("支持图片与网页链接").font(.system(size:11)).foregroundStyle(.secondary)
                         }
-                    }.frame(height:128)
+                        Button("上传图片",action:chooseImages).font(.system(size:12,weight:.medium)).foregroundStyle(Color.cloudAccent).buttonStyle(QuietButton()).frame(height:24)
+                    }.frame(height:160)
                 }
             } else {
                 DropWell(active:dropping) {
@@ -235,10 +251,14 @@ struct AestheticsView: View {
                         }
                     }
                 }}
-                HStack {Text("\(store.items.count) 张");Spacer();Button("全部清除",action:store.clear)}
-                    .font(.system(size:10)).foregroundStyle(.secondary).buttonStyle(QuietButton())
+                HStack(spacing:16) {Button("上传图片",action:chooseImages);Spacer();Text("\(store.items.count) 张");Button("全部清除",action:store.clear)}
+                    .font(.system(size:11)).foregroundStyle(.secondary).buttonStyle(QuietButton())
             }
             if !store.feedback.isEmpty {Text(store.feedback).font(.system(size:10)).foregroundStyle(.secondary)}
+        }.contextMenu {
+            Button("上传图片",action:chooseImages)
+            Button("粘贴图片链接") {if let raw=NSPasteboard.general.string(forType:.string) {store.add(raw)}}
+            Button("输入图片链接") {enteringLink=true;requestKeyboard();editing=true}
         }.onChange(of:editing) {interacting=editing}.onDisappear {interacting=false}
     }
 }

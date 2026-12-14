@@ -4,6 +4,7 @@ import SwiftUI
 struct ActivityGlyph: View {
     var size: CGFloat = 22
     var active = true
+    var tint:Color = .primary
     @Environment(\.accessibilityReduceMotion) private var reduce
     var body: some View {
         TimelineView(.animation(minimumInterval: 1.0 / 30, paused: reduce || !active)) { timeline in
@@ -17,9 +18,9 @@ struct ActivityGlyph: View {
                     let rect = CGRect(x: center.x + cos(angle) * radius - side / 2,
                                       y: center.y + sin(angle) * radius - side / 2,
                                       width: side, height: side)
-                    context.fill(Path(roundedRect: rect, cornerRadius: side * 0.35), with: .color(active ? .mint.opacity(0.55 + Double(index) * 0.2) : .gray))
+                    context.fill(Path(roundedRect: rect, cornerRadius: side * 0.35), with: .color(active ? tint.opacity(0.55 + Double(index) * 0.2) : .gray))
                 }
-                context.fill(Path(ellipseIn: CGRect(x: center.x - size * 0.075, y: center.y - size * 0.075, width: size * 0.15, height: size * 0.15)), with: .color(active ? .white : .gray))
+                context.fill(Path(ellipseIn: CGRect(x: center.x - size * 0.075, y: center.y - size * 0.075, width: size * 0.15, height: size * 0.15)), with: .color(active ? tint : .gray))
             }
         }.frame(width: size, height: size).allowsHitTesting(false).accessibilityHidden(true)
     }

@@ -6,7 +6,7 @@ struct DropWell<Content: View>: View {
     @Environment(\.accessibilityReduceMotion) private var reduce
     var body: some View {
         content().frame(maxWidth:.infinity)
-            .padding(16)
+            .padding(20)
             .background(Color.cloudAccent.opacity(active ? 0.10:0.025),in:RoundedRectangle(cornerRadius:18,style:.continuous))
             .overlay {
                 RoundedRectangle(cornerRadius:18,style:.continuous)
@@ -22,7 +22,7 @@ struct DropArtwork: View {
     var active: Bool
     @Environment(\.accessibilityReduceMotion) private var reduce
     var body: some View {
-        HStack(spacing:18) {
+        HStack(spacing:20) {
             tile(images ? "photo":"doc.text",rotation:-9)
             Image(systemName:active ? "arrow.down":"arrow.right").font(.system(size:14,weight:.medium)).foregroundStyle(Color.cloudAccent)
                 .contentTransition(.symbolEffect(.replace))
@@ -31,7 +31,7 @@ struct DropArtwork: View {
     }
     private func tile(_ symbol:String,rotation:Double)->some View {
         Image(systemName:symbol).font(.system(size:24,weight:.light)).foregroundStyle(Color.cloudAccent)
-            .frame(width:48,height:54)
+            .frame(width:48,height:56)
             .background(Color.primary.opacity(0.055),in:RoundedRectangle(cornerRadius:12))
             .overlay(RoundedRectangle(cornerRadius:12).strokeBorder(Color.primary.opacity(0.09),lineWidth:0.6))
             .rotationEffect(.degrees(active ? 0:rotation))

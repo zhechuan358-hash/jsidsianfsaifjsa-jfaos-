@@ -23,7 +23,6 @@ private struct ThinScrollBar: ViewModifier {
     func body(content: Content) -> some View {
         content
             .scrollIndicators(.hidden)
-            .contentMargins(.trailing, 8, for: .scrollContent)
             .scrollPosition($position)
             .onScrollGeometryChange(for: ScrollMetrics.self) { geometry in
                 ScrollMetrics(viewport: geometry.containerSize.height,
@@ -59,7 +58,7 @@ struct CompactScrollView<Content: View>: View {
     @State private var contentHeight: CGFloat = 82
     var body: some View {
         ScrollView {
-            content().fixedSize(horizontal: false, vertical: true)
+            content().frame(maxWidth: .infinity, alignment: .leading).fixedSize(horizontal: false, vertical: true)
                 .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { contentHeight = $0 }
         }.frame(height: min(maximumHeight, max(1, contentHeight)))
             .scrollBounceBehavior(.basedOnSize)

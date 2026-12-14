@@ -71,8 +71,8 @@ struct DeviceBadge: View {
         Button {
             if let url = URL(string: "x-apple.systempreferences:com.apple.BluetoothSettings") { NSWorkspace.shared.open(url) }
         } label: {
-            HStack(spacing: 7) {
-                Image(systemName: device.symbol).font(.system(size: 17)).foregroundStyle(Color.cloudAccent).frame(width:28)
+            HStack(spacing: 8) {
+                Image(systemName: device.symbol).font(.system(size: 17)).foregroundStyle(Color.cloudAccent).frame(width:24)
                     .symbolEffect(.bounce, value: arrived && !reduce)
                 Text(device.name).font(.system(size: 12, weight: .medium)).lineLimit(1)
                 Spacer(minLength:8)

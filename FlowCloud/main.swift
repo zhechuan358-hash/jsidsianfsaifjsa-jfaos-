@@ -352,7 +352,7 @@ final class Monitor: ObservableObject {
         let now = Date()
         readPlan(now:now)
         let (level, ac) = battery()
-        if power != "—" && ac != plugged { alert(ac ? "已接入电源" : "正在使用电池",Source(.battery,"bolt.fill",.green)) }
+        if power != "—" && ac != plugged { alert(ac ? "已接入电源" : "正在使用电池",Source(.battery,"bolt.fill",.primary)) }
         power = level
         plugged = ac
         if let next = ticks() {
@@ -438,7 +438,7 @@ let favoriteStore = MainActor.assumeIsolated {
     let store=FavoriteStore()
     store.onAdd={[weak store] item in
         model.receivedContent(.favorites)
-        model.alert(store?.feedback ?? "已收藏",Source(item.url.map{.web($0)} ?? .detail,"bookmark.fill",.mint),item.title,ephemeral:true)
+        model.alert(store?.feedback ?? "已收藏",Source(item.url.map{.web($0)} ?? .detail,"bookmark.fill",.primary),item.title,ephemeral:true)
     }
     return store
 }
@@ -669,7 +669,7 @@ struct Source:Equatable {
     var destination:Destination
     var symbol:String
     var tint:Color
-    init(_ destination:Destination = .detail,_ symbol:String="bell.fill",_ tint:Color = .mint){
+    init(_ destination:Destination = .detail,_ symbol:String="bell.fill",_ tint:Color = .primary){
         self.destination=destination
         self.symbol=symbol
         self.tint=tint
@@ -1048,39 +1048,39 @@ struct Wing:View {
             Group {
                 if m.showingAppNotice && (m.banner || m.expanded),let latest=m.preview {SourceIcon(source:latest.source,size:20)}
                 else if let plan=m.plan {
-                    ActivityGlyph(size:20)
+                    ActivityGlyph(size:20,tint:.white)
                         .overlay(Circle().trim(from:0,to:CGFloat(plan.current)/CGFloat(plan.steps.count))
-                        .stroke(.mint,style:StrokeStyle(lineWidth:1.6,lineCap:.round)).rotationEffect(.degrees(-90)).padding(-2))
+                        .stroke(.white,style:StrokeStyle(lineWidth:1.6,lineCap:.round)).rotationEffect(.degrees(-90)).padding(-2))
                 } else if let report=m.reportedTasks.first {
-                    ActivityGlyph(size:20)
+                    ActivityGlyph(size:20,tint:.white)
                         .overlay(Circle().trim(from:0,to:CGFloat(report.plan.current)/CGFloat(report.plan.steps.count))
-                        .stroke(.mint,style:StrokeStyle(lineWidth:1.6,lineCap:.round)).rotationEffect(.degrees(-90)).padding(-2))
-                } else if m.chat {ActivityGlyph(size:21)}
-                else if m.fraction != nil && (!m.task.isEmpty || m.paused == nil) {ActivityGlyph(size:20)}
+                        .stroke(.white,style:StrokeStyle(lineWidth:1.6,lineCap:.round)).rotationEffect(.degrees(-90)).padding(-2))
+                } else if m.chat {ActivityGlyph(size:21,tint:.white)}
+                else if m.fraction != nil && (!m.task.isEmpty || m.paused == nil) {ActivityGlyph(size:20,tint:.white)}
                 else if m.fraction != nil {SourceIcon(source:m.activeSource,size:20)}
-                else if converter.busy {ActivityGlyph(size:20)}
+                else if converter.busy {ActivityGlyph(size:20,tint:.white)}
                 else if m.banner, let latest=m.preview {SourceIcon(source:latest.source,size:20)}
                 else if !m.expanded, let event=connections.current {
-                    Image(systemName:event.device.symbol).font(.system(size:17,weight:.medium)).foregroundStyle(.mint)
+                    Image(systemName:event.device.symbol).font(.system(size:17,weight:.medium)).foregroundStyle(.white)
                 }
                 else if m.hasNewContent && m.section == .favorites {
-                    Image(systemName:"bookmark.fill").font(.system(size:13,weight:.medium)).foregroundStyle(.mint)
+                    Image(systemName:"bookmark.fill").font(.system(size:13,weight:.medium)).foregroundStyle(.white)
                 } else if m.hasNewContent && !m.files.isEmpty {
-                    Image(systemName:"tray.full.fill").font(.system(size:13,weight:.medium)).foregroundStyle(.mint)
+                    Image(systemName:"tray.full.fill").font(.system(size:13,weight:.medium)).foregroundStyle(.white)
                 } else if live.music?.playing==true {
-                    Image(systemName:"waveform").font(.system(size:15)).foregroundStyle(.mint)
+                    Image(systemName:"waveform").font(.system(size:15)).foregroundStyle(.white)
                 } else if !live.meetings.isEmpty {
-                    Image(systemName:"video.fill").font(.system(size:14)).foregroundStyle(.mint)
+                    Image(systemName:"video.fill").font(.system(size:14)).foregroundStyle(.white)
                 } else {
                     Image(systemName:m.messages.isEmpty ? "bell.fill":"bell.badge.fill")
-                        .symbolRenderingMode(.palette).foregroundStyle(m.messages.isEmpty ? Color.white.opacity(0.76):Color.mint,.white)
+                        .symbolRenderingMode(.palette).foregroundStyle(m.messages.isEmpty ? Color.white.opacity(0.76):Color.white,.white)
                         .font(.system(size:12,weight:.medium))
                 }
             }.frame(width:44)
             Color.clear.frame(width:m.gap)
             Text(m.showingAppNotice && (m.banner || m.expanded) ? m.power : (m.plan?.countLabel ?? m.reportedTasks.first?.plan.countLabel ?? (m.fraction == nil ? (converter.busy ? "\(converter.pending.count) 项" : (m.hasNewContent && m.shelf && !m.files.isEmpty ? "\(m.files.count) 项" : m.power)) : m.detail)))
                 .font(.system(size:11,weight:.medium,design:.rounded)).monospacedDigit()
-                .foregroundStyle(m.plugged || m.hasActivity ? Color.mint:Color.white)
+                .foregroundStyle(Color.white)
                 .frame(width:44)
         }.padding(.horizontal,6).frame(height:m.bar).background(.black,in:NotchSilhouette())
         .animation(.easeOut(duration:0.18),value:m.hasActivity)
@@ -1237,10 +1237,10 @@ struct Cloud:View {
     }
     var footer:some View {
         HStack(spacing:m.contentWidth<400 ? 4:10) {
-            Button {capture(false)} label:{HStack(spacing:6){Image(systemName:"viewfinder").frame(width:m.contentWidth<400 ? 18:PanelGrid.slot);Text("截图")}}.help("选区截图 · ⌥⌘S")
-            Button {capture(true)} label:{HStack(spacing:6){Image(systemName:"record.circle").frame(width:m.contentWidth<400 ? 18:PanelGrid.slot);Text("录屏")}}.help("选区录屏 · ⌥⌘R")
+            Button {capture(false)} label:{HStack(spacing:8){Image(systemName:"viewfinder").frame(width:m.contentWidth<400 ? 18:PanelGrid.slot);Text("截图")}}.help("选区截图 · ⌥⌘S")
+            Button {capture(true)} label:{HStack(spacing:8){Image(systemName:"record.circle").frame(width:m.contentWidth<400 ? 18:PanelGrid.slot);Text("录屏")}}.help("选区录屏 · ⌥⌘R")
             Button(action:m.toggle) {
-                HStack(spacing:5) {
+                HStack(spacing:8) {
                     Image(systemName:m.deadline != nil ? "pause.fill":(m.paused != nil ? "play.fill":"timer")).frame(width:m.contentWidth<400 ? 18:PanelGrid.slot)
                     Text(m.deadline != nil || m.paused != nil ? m.focusDetail : "专注").monospacedDigit()
                 }
@@ -1328,7 +1328,7 @@ struct Cloud:View {
                     Button {actions.bridge()} label:{Text(m.noticeHealth.replacingOccurrences(of:"第三方通知 · ",with:""))}.buttonStyle(QuietButton())
                     Spacer(minLength:4)
                     if !m.messages.isEmpty {Text("\(m.messages.count) 条").monospacedDigit()}
-                }.font(.system(size:10)).foregroundStyle(.secondary).padding(.horizontal,6)
+                }.font(.system(size:10)).foregroundStyle(.secondary)
                 if m.hasActivity { activity }
                 if live.music != nil || !live.meetings.isEmpty || !live.musicHealth.isEmpty || !live.meetingHealth.isEmpty {LiveActivityView(watcher:live)}
                 if !converter.pending.isEmpty {
@@ -1365,7 +1365,7 @@ struct Cloud:View {
                                     Button {m.notificationFocus=id} label:{Text((entry?.source.name ?? "通知")+" \(m.messages.filter{$0.source.group==id}.count)").foregroundStyle(m.visibleMessages.first?.source.group==id ? Color.cloudAccent:Color.secondary)}.buttonStyle(QuietButton())
                                 }
                             }.font(.system(size:11))
-                        }.scrollIndicators(.hidden).frame(height:22).padding(.horizontal,6)
+                        }.scrollIndicators(.hidden).frame(height:22)
                     }
                     heading
                     VStack(spacing:8) {
@@ -1385,7 +1385,7 @@ struct Cloud:View {
         VStack(spacing:16) {
             sections
             if m.section == .conversion {ConversionView(store:converter,owner:flowPanel,interacting:Binding(get:{m.favoriteInteraction},set:{m.favoriteInteraction=$0}),dropping:m.dragTarget)}
-            else if m.section == .aesthetics {AestheticsView(store:aesthetics,requestKeyboard:{NSApp.activate(ignoringOtherApps:true);flowPanel.makeKeyAndOrderFront(nil)},interacting:Binding(get:{m.favoriteInteraction},set:{m.favoriteInteraction=$0}),dropping:m.dragTarget)}
+            else if m.section == .aesthetics {AestheticsView(store:aesthetics,owner:flowPanel,requestKeyboard:{NSApp.activate(ignoringOtherApps:true);flowPanel.makeKeyAndOrderFront(nil)},interacting:Binding(get:{m.favoriteInteraction},set:{m.favoriteInteraction=$0}),dropping:m.dragTarget)}
             else if m.section == .favorites {FavoritesView(store:favorites,interacting:Binding(get:{m.favoriteInteraction},set:{m.favoriteInteraction=$0}),requestKeyboard:{NSApp.activate(ignoringOtherApps:true);flowPanel.makeKeyAndOrderFront(nil)},owner:flowPanel)}
             else if m.shelf {shelfContent}
             else {CompactScrollView {notificationContent}}
