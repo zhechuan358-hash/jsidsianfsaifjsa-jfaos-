@@ -178,6 +178,7 @@ struct ReportedTask: Identifiable, Equatable {
     let client: String
     let plan: StagePlan
     let file: URL
+    var revision:Date = .distantPast
 }
 enum PanelSection { case notifications, shelf, favorites, aesthetics, conversion }
 final class Monitor: ObservableObject {
@@ -246,13 +247,14 @@ final class Monitor: ObservableObject {
     @Published var reportedTasks=[ReportedTask]()
     @Published var noticeHealth="正在检查通知连接"
     @Published var hiddenClients=Set<String>()
+    var onTaskDismiss:((ReportedTask)->Void)?
     func removeReportedTask(_ task: ReportedTask) {
-        do {try FileManager.default.removeItem(at:task.file);reportedTasks.removeAll{$0.id==task.id}}
+        do {try FileManager.default.removeItem(at:task.file);onTaskDismiss?(task);reportedTasks.removeAll{$0.id==task.id}}
         catch {noticeHealth="任务移除失败，请重试"}
     }
     @Published var trusted=AXIsProcessTrusted()
     @Published var plan:StagePlan?
-    var chat:Bool { linked && trusted && signal == .active }
+    var chat:Bool { linked && trusted && signal == .active && (clients.isEmpty || clients.contains{$0.signal == .active && !hiddenClients.contains($0.id)}) }
     var connectionLabel:String {
         if !linked {return "连接应用"}
         return trusted ? "已授权" : "待授权"
@@ -777,12 +779,12 @@ struct SourceIcon:View {
     }
 }
 
-// All leading symbols center at 20 pt, labels start at 40 pt inside the content.
+// Consistent 24 pt icon column and 8 pt text gap within the 24 pt outer inset.
 private enum PanelGrid {
-    static let inset:CGFloat = 6
-    static let slot:CGFloat = 28
-    static let gap:CGFloat = 6
-    static let trailing:CGFloat = 10
+    static let inset:CGFloat = 0
+    static let slot:CGFloat = 24
+    static let gap:CGFloat = 8
+    static let trailing:CGFloat = 0
     static let canvasHeight:CGFloat = 520
 }
 struct JumpRow<Content:View>:View {
@@ -1037,6 +1039,7 @@ struct NotchSilhouette: Shape {
     }
 }
 struct Wing:View {
+    @ObservedObject private var live=liveActivities
     @ObservedObject var m:Monitor
     @ObservedObject private var connections = devicePresentation
     @ObservedObject private var converter = conversionStore
@@ -1064,6 +1067,10 @@ struct Wing:View {
                     Image(systemName:"bookmark.fill").font(.system(size:13,weight:.medium)).foregroundStyle(.mint)
                 } else if m.hasNewContent && !m.files.isEmpty {
                     Image(systemName:"tray.full.fill").font(.system(size:13,weight:.medium)).foregroundStyle(.mint)
+                } else if live.music?.playing==true {
+                    Image(systemName:"waveform").font(.system(size:15)).foregroundStyle(.mint)
+                } else if !live.meetings.isEmpty {
+                    Image(systemName:"video.fill").font(.system(size:14)).foregroundStyle(.mint)
                 } else {
                     Image(systemName:m.messages.isEmpty ? "bell.fill":"bell.badge.fill")
                         .symbolRenderingMode(.palette).foregroundStyle(m.messages.isEmpty ? Color.white.opacity(0.76):Color.mint,.white)
@@ -1071,7 +1078,7 @@ struct Wing:View {
                 }
             }.frame(width:44)
             Color.clear.frame(width:m.gap)
-            Text(m.showingAppNotice && (m.banner || m.expanded) ? m.power : (m.plan?.countLabel ?? (m.fraction == nil ? (converter.busy ? "\(converter.pending.count) 项" : (m.hasNewContent && m.shelf && !m.files.isEmpty ? "\(m.files.count) 项" : m.power)) : m.detail)))
+            Text(m.showingAppNotice && (m.banner || m.expanded) ? m.power : (m.plan?.countLabel ?? m.reportedTasks.first?.plan.countLabel ?? (m.fraction == nil ? (converter.busy ? "\(converter.pending.count) 项" : (m.hasNewContent && m.shelf && !m.files.isEmpty ? "\(m.files.count) 项" : m.power)) : m.detail)))
                 .font(.system(size:11,weight:.medium,design:.rounded)).monospacedDigit()
                 .foregroundStyle(m.plugged || m.hasActivity ? Color.mint:Color.white)
                 .frame(width:44)
@@ -1108,6 +1115,7 @@ struct NotchSlide:ViewModifier,Animatable {
     }
 }
 struct Cloud:View {
+    @ObservedObject private var live=liveActivities
     @ObservedObject var m:Monitor
     @ObservedObject private var converter = conversionStore
     @ObservedObject private var favorites = favoriteStore
@@ -1154,10 +1162,7 @@ struct Cloud:View {
                 HStack {
                 JumpRow(source:Source(plan.destination,"list.bullet"),title:plan.title,details:plan.summary,iconSize:24) {
                     HStack(spacing:8) {
-                        Text(plan.title).lineLimit(1).truncationMode(.middle)
-                        Spacer(minLength:4)
-                        ActivityGlyph(size:16,active:m.expanded)
-                        taskTag(plan.countLabel)
+                        stageContent(plan)
                     }
                 }.frame(minHeight:38)
                 Button {try? FileManager.default.removeItem(at:m.planFile);m.plan=nil;m.lastSnapshot=nil} label:{Image(systemName:"trash")}.buttonStyle(QuietButton()).foregroundStyle(.secondary).help("删除任务")
@@ -1166,7 +1171,7 @@ struct Cloud:View {
             ForEach(m.reportedTasks) {task in
                 HStack {
                     JumpRow(source:Source(task.plan.destination,"list.bullet"),title:task.client+" · "+task.plan.title,details:task.plan.summary,iconSize:24) {
-                        HStack {Text(task.plan.title).lineLimit(1);Spacer();taskTag(task.plan.countLabel)}
+                        stageContent(task.plan,client:task.client)
                     }
                     Button {m.removeReportedTask(task)} label:{Image(systemName:"trash")}.buttonStyle(QuietButton()).foregroundStyle(.secondary)
                 }
@@ -1214,6 +1219,22 @@ struct Cloud:View {
         Text(text).font(.system(size:10,weight:.medium)).monospacedDigit().lineLimit(1)
             .foregroundStyle(Color.cloudAccent)
     }
+    func stageContent(_ plan:StagePlan,client:String="")->some View {
+        VStack(alignment:.leading,spacing:6) {
+            HStack {
+                Text(plan.title).font(.system(size:12,weight:.medium)).lineLimit(1).truncationMode(.middle)
+                Spacer(minLength:8)
+                taskTag(plan.countLabel)
+            }
+            Text((client.isEmpty ? "":client+" · ")+plan.steps[min(plan.current,plan.steps.count-1)])
+                .font(.system(size:11)).foregroundStyle(.secondary).lineLimit(1)
+            HStack(spacing:3) {
+                ForEach(plan.steps.indices,id:\.self) {i in
+                    Capsule().fill(i<plan.current ? Color.cloudAccent:i==plan.current ? Color.cloudAccent.opacity(0.5):Color.primary.opacity(0.10)).frame(height:2)
+                }
+            }.accessibilityLabel("已完成 \(plan.current) 步，共 \(plan.steps.count) 步")
+        }.padding(.vertical,6)
+    }
     var footer:some View {
         HStack(spacing:m.contentWidth<400 ? 4:10) {
             Button {capture(false)} label:{HStack(spacing:6){Image(systemName:"viewfinder").frame(width:m.contentWidth<400 ? 18:PanelGrid.slot);Text("截图")}}.help("选区截图 · ⌥⌘S")
@@ -1234,7 +1255,7 @@ struct Cloud:View {
             }.help(lightAppearance ? "切换暗色":"切换亮色").accessibilityLabel("切换亮暗模式")
             Button {actions.bridge()} label:{Image(systemName:"link").frame(width:24,height:28)}.help(m.connectionLabel+" · 管理通知连接").accessibilityLabel("管理通知连接")
             Button {NSApp.terminate(nil)} label:{Image(systemName:"power").frame(width:24,height:28)}.help("退出流体云").accessibilityLabel("退出流体云")
-        }.font(.system(size:12,weight:.medium)).foregroundStyle(Color.primary.opacity(0.60)).buttonStyle(QuietButton()).padding(.horizontal,6).frame(height:34)
+        }.font(.system(size:12,weight:.medium)).foregroundStyle(Color.primary.opacity(0.60)).buttonStyle(QuietButton()).frame(height:34)
     }
     var sections:some View {
         FluidTabs(selection:$m.section).frame(maxWidth:.infinity)
@@ -1308,7 +1329,8 @@ struct Cloud:View {
                     Spacer(minLength:4)
                     if !m.messages.isEmpty {Text("\(m.messages.count) 条").monospacedDigit()}
                 }.font(.system(size:10)).foregroundStyle(.secondary).padding(.horizontal,6)
-                if m.hasActivity || m.clients.contains(where:{$0.signal == .active}) { activity }
+                if m.hasActivity { activity }
+                if live.music != nil || !live.meetings.isEmpty || !live.musicHealth.isEmpty || !live.meetingHealth.isEmpty {LiveActivityView(watcher:live)}
                 if !converter.pending.isEmpty {
                     VStack(spacing:10) {
                         ForEach(converter.pending) {job in
@@ -1351,7 +1373,7 @@ struct Cloud:View {
                             row(entry).frame(height:56)
                         }
                     }.padding(.leading,PanelGrid.inset).padding(.trailing,PanelGrid.trailing)
-                } else if !m.hasActivity && converter.pending.isEmpty && devices.connected.isEmpty {
+                } else if !m.hasActivity && converter.pending.isEmpty && devices.connected.isEmpty && live.music==nil && live.meetings.isEmpty {
                     VStack(spacing:9) {
                         Image(systemName:"bell").font(.system(size:24,weight:.light)).foregroundStyle(Color.primary.opacity(0.4))
                         Text("暂无通知").font(.system(size:12)).foregroundStyle(Color.primary.opacity(0.55))
@@ -1362,8 +1384,8 @@ struct Cloud:View {
     var content:some View {
         VStack(spacing:16) {
             sections
-            if m.section == .conversion {ConversionView(store:converter,owner:flowPanel,interacting:Binding(get:{m.favoriteInteraction},set:{m.favoriteInteraction=$0}))}
-            else if m.section == .aesthetics {AestheticsView(store:aesthetics,requestKeyboard:{NSApp.activate(ignoringOtherApps:true);flowPanel.makeKeyAndOrderFront(nil)},interacting:Binding(get:{m.favoriteInteraction},set:{m.favoriteInteraction=$0}))}
+            if m.section == .conversion {ConversionView(store:converter,owner:flowPanel,interacting:Binding(get:{m.favoriteInteraction},set:{m.favoriteInteraction=$0}),dropping:m.dragTarget)}
+            else if m.section == .aesthetics {AestheticsView(store:aesthetics,requestKeyboard:{NSApp.activate(ignoringOtherApps:true);flowPanel.makeKeyAndOrderFront(nil)},interacting:Binding(get:{m.favoriteInteraction},set:{m.favoriteInteraction=$0}),dropping:m.dragTarget)}
             else if m.section == .favorites {FavoritesView(store:favorites,interacting:Binding(get:{m.favoriteInteraction},set:{m.favoriteInteraction=$0}),requestKeyboard:{NSApp.activate(ignoringOtherApps:true);flowPanel.makeKeyAndOrderFront(nil)},owner:flowPanel)}
             else if m.shelf {shelfContent}
             else {CompactScrollView {notificationContent}}
@@ -1418,7 +1440,7 @@ struct Cloud:View {
                 .overlay(alignment:.leading){if m.expanded {resizeEdge(true)}}
                 .overlay(alignment:.trailing){if m.expanded {resizeEdge(false)}}
                 .onGeometryChange(for:CGFloat.self){$0.size.height} action:{m.surfaceHeight=$0}
-                .onDrop(of:[UTType.fileURL.identifier,UTType.url.identifier,UTType.plainText.identifier],delegate:FileDrop(m:m))
+                .onDrop(of:[UTType.fileURL.identifier,UTType.url.identifier,UTType.plainText.identifier,UTType.image.identifier],delegate:FileDrop(m:m))
                 .modifier(NotchSlide(progress:reduce ? 1:(m.expanded || m.banner || showingDevice ? 1:0),collapsedWidth:m.triggerWidth,expandedWidth:width))
                 .opacity(reduce && !m.expanded && !m.banner && !showingDevice ? 0:1)
                 .allowsHitTesting(m.expanded || m.banner || showingDevice)
@@ -1453,12 +1475,12 @@ struct Cloud:View {
 
 struct FileDrop:DropDelegate {
     let m:Monitor
-    func validateDrop(info:DropInfo)->Bool {info.hasItemsConforming(to:[UTType.fileURL.identifier,UTType.url.identifier,UTType.plainText.identifier]) && !m.busy && !dialogActive}
+    func validateDrop(info:DropInfo)->Bool {
+        !m.busy && !dialogActive && info.hasItemsConforming(to:m.section == .conversion ? [UTType.fileURL.identifier]:[UTType.fileURL.identifier,UTType.url.identifier,UTType.plainText.identifier,UTType.image.identifier])
+    }
     func dropEntered(info:DropInfo) {
         let files=info.hasItemsConforming(to:[UTType.fileURL.identifier])
-        if !((m.section == .conversion && files) || (m.section == .aesthetics && !files)) {
-            m.section=files ? .shelf:.favorites
-        }
+        m.section=DropRouting.destination(m.section,file:files,image:info.hasItemsConforming(to:[UTType.image.identifier]))
         m.dragTarget=true
         interaction.open(now:ProcessInfo.processInfo.systemUptime,allowance:3)
         expand(true)
@@ -1467,6 +1489,17 @@ struct FileDrop:DropDelegate {
     func dropUpdated(info:DropInfo)->DropProposal? {DropProposal(operation:.copy)}
     func performDrop(info:DropInfo)->Bool {
         m.dragTarget=false
+        guard validateDrop(info:info) else {return false}
+        if m.section == .aesthetics,!info.hasItemsConforming(to:[UTType.fileURL.identifier,UTType.url.identifier,UTType.plainText.identifier]),info.hasItemsConforming(to:[UTType.image.identifier]) {
+            let providers=info.itemProviders(for:[UTType.image.identifier])
+            for provider in providers.prefix(8) {
+                guard let type=provider.registeredTypeIdentifiers.first(where:{UTType($0)?.conforms(to:.image)==true}) else {continue}
+                provider.loadDataRepresentation(forTypeIdentifier:type) {data,_ in
+                    DispatchQueue.main.async {if let data {aestheticStore.importImage(data)} else {aestheticStore.feedback="未能读取图片"}}
+                }
+            }
+            return !providers.isEmpty
+        }
         if !info.hasItemsConforming(to:[UTType.fileURL.identifier]) {
             let collectingImages=m.section == .aesthetics
             let providers=info.itemProviders(for:[UTType.url.identifier,UTType.plainText.identifier])
@@ -1476,7 +1509,7 @@ struct FileDrop:DropDelegate {
                     let text=(item as? URL)?.absoluteString ?? (item as? String) ?? (item as? Data).flatMap{String(data:$0,encoding:.utf8)}
                     DispatchQueue.main.async {
                         if let text {if collectingImages {aestheticStore.add(text)} else {_ = favoriteStore.add(text)}}
-                        else {favoriteStore.feedback="未能读取内容，请粘贴后收藏"}
+                        else {if collectingImages {aestheticStore.feedback="未能读取图片链接"} else {favoriteStore.feedback="未能读取内容，请粘贴后收藏"}}
                     }
                 }
             }
@@ -1484,6 +1517,7 @@ struct FileDrop:DropDelegate {
         }
         let providers=info.itemProviders(for:[UTType.fileURL.identifier])
         let converting=m.section == .conversion
+        let collectingImages=m.section == .aesthetics
         for provider in providers.prefix(converting ? 20:8) {
             provider.loadDataRepresentation(forTypeIdentifier:UTType.fileURL.identifier) {data,error in
                 DispatchQueue.main.async {
@@ -1492,6 +1526,7 @@ struct FileDrop:DropDelegate {
                         return
                     }
                     if converting {conversionStore.add([url])}
+                    else if collectingImages {aestheticStore.importFile(url)}
                     else {m.stash([url])}
                 }
             }
@@ -1669,7 +1704,11 @@ let taskReports=TaskReports {reports,completed in
     if model.reportedTasks != reports {model.reportedTasks=reports}
     for task in completed {model.alert(task.client+" · "+task.plan.title+" 已完成",Source(task.plan.destination,"checkmark.circle"),task.plan.summary)}
 }
+model.onTaskDismiss={taskReports.dismiss($0)}
 Timer.scheduledTimer(withTimeInterval:1,repeats:true){_ in model.refresh(); updateLinks();taskReports.scan() }
+liveActivities.refresh()
+let liveTimer=Timer(timeInterval:2,repeats:true){_ in liveActivities.refresh()}
+RunLoop.main.add(liveTimer,forMode:.common)
 deviceWatcher.onChange={device,connected in
     devicePresentation.enqueue(device,connected:connected)
 }

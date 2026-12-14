@@ -1,0 +1,15 @@
+{
+  "version": 1,
+  "defaultActionId": "flowcloud",
+  "actions": [
+    {
+      "id": "flowcloud",
+      "name": "流体云",
+      "command": "open Release/FlowCloud.app",
+      "cwd": "FlowCloud",
+      "background": false,
+      "source": "agent",
+      "open": { "type": "terminal" }
+    }
+  ]
+}

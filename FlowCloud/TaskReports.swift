@@ -7,6 +7,11 @@ final class TaskReports {
     private var reading=false
     private var previous=[String:StagePlan]()
     private var initialized=false
+    private var dismissed=[String:Date]()
+    func dismiss(_ task:ReportedTask) {
+        dismissed=dismissed.filter{Date().timeIntervalSince($0.value)<3600}
+        dismissed[task.id]=task.revision;previous[task.id]=nil
+    }
     init(directory: URL=FileManager.default.temporaryDirectory.appendingPathComponent("local.flowcloud-tasks"),receive: @escaping ([ReportedTask],[ReportedTask]) -> Void) {
         self.directory=directory;self.receive=receive
     }
@@ -19,14 +24,16 @@ final class TaskReports {
                   info.isRegularFile==true,info.isSymbolicLink != true,(info.fileSize ?? Int.max)<8192,
                   let modified=info.contentModificationDate,now.timeIntervalSince(modified)<3600,
                   let raw=try? String(contentsOf:file,encoding:.utf8),let plan=StagePlan(raw) else {return nil}
-            return ReportedTask(id:file.lastPathComponent,client:parts[0]=="trae" ? "TRAE":parts[0]=="codex" ? "Codex":"ChatGPT",plan:plan,file:file)
+            return ReportedTask(id:file.lastPathComponent,client:parts[0]=="trae" ? "TRAE":parts[0]=="codex" ? "Codex":"ChatGPT",plan:plan,file:file,revision:modified)
         }
     }
     func scan() {
         guard !reading else {return};reading=true
         queue.async {
-            let reports=Self.read(self.directory)
+            let snapshot=Self.read(self.directory)
             DispatchQueue.main.async {
+                let reports=snapshot.filter{self.dismissed[$0.id] != $0.revision}
+                for task in reports {self.dismissed[task.id]=nil}
                 let completed=self.initialized ? reports.filter{$0.plan.finished && self.previous[$0.id] != $0.plan}:[]
                 self.initialized=true
                 self.previous=Dictionary(uniqueKeysWithValues:reports.map{($0.id,$0.plan)})

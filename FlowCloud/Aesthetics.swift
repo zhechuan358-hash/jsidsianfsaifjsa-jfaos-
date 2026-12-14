@@ -13,19 +13,21 @@ struct Aesthetic: Identifiable, Codable {
 }
 
 enum ImageCollection {
-    static func jpeg(_ data: Data) throws -> Data {
-        guard data.count <= 16_777_216,
-              let source=CGImageSourceCreateWithData(data as CFData,nil),
+    static func validated(_ data:Data) throws -> UTType {
+        guard !data.isEmpty,data.count<=16_777_216,
+              let source=CGImageSourceCreateWithData(data as CFData,nil),CGImageSourceGetStatus(source) == .statusComplete,
+              let identifier=CGImageSourceGetType(source),let type=UTType(identifier as String),type.conforms(to:.image),
               let properties=CGImageSourceCopyPropertiesAtIndex(source,0,nil) as? [CFString:Any],
-              let w=properties[kCGImagePropertyPixelWidth] as? Int,
-              let h=properties[kCGImagePropertyPixelHeight] as? Int,
+              let w=properties[kCGImagePropertyPixelWidth] as? Int,let h=properties[kCGImagePropertyPixelHeight] as? Int,
               w>0,h>0,w<=32768,h<=32768,Int64(w)*Int64(h)<=100_000_000,
-              let image=CGImageSourceCreateThumbnailAtIndex(source,0,[kCGImageSourceCreateThumbnailFromImageAlways:true,kCGImageSourceThumbnailMaxPixelSize:2400,kCGImageSourceCreateThumbnailWithTransform:true] as CFDictionary) else {throw URLError(.cannotDecodeContentData)}
-        let output=NSMutableData()
-        guard let destination=CGImageDestinationCreateWithData(output,UTType.jpeg.identifier as CFString,1,nil) else {throw URLError(.cannotDecodeContentData)}
-        CGImageDestinationAddImage(destination,image,[kCGImageDestinationLossyCompressionQuality:0.9] as CFDictionary)
-        guard CGImageDestinationFinalize(destination) else {throw URLError(.cannotDecodeContentData)}
-        return output as Data
+              CGImageSourceCreateThumbnailAtIndex(source,0,[kCGImageSourceCreateThumbnailFromImageAlways:true,kCGImageSourceThumbnailMaxPixelSize:64] as CFDictionary) != nil
+        else {throw URLError(.cannotDecodeContentData)}
+        return type
+    }
+    static func thumbnail(_ url:URL)->NSImage? {
+        guard let source=CGImageSourceCreateWithURL(url as CFURL,nil),
+              let image=CGImageSourceCreateThumbnailAtIndex(source,0,[kCGImageSourceCreateThumbnailFromImageAlways:true,kCGImageSourceThumbnailMaxPixelSize:480,kCGImageSourceCreateThumbnailWithTransform:true] as CFDictionary) else {return nil}
+        return NSImage(cgImage:image,size:NSSize(width:image.width,height:image.height))
     }
     static func fetch(_ url: URL, source: URL) async throws -> Data {
         var request=URLRequest(url:url,timeoutInterval:15)
@@ -43,7 +45,8 @@ enum ImageCollection {
             guard data.count<16_777_216 else {throw URLError(.dataLengthExceedsMaximum)}
             data.append(byte)
         }
-        return try jpeg(data)
+        _ = try validated(data)
+        return data
     }
 }
 
@@ -65,8 +68,52 @@ enum ImageCollection {
         }
     }
     func localURL(_ item: Aesthetic) -> URL? {
-        guard let name=item.localName,name==item.id.uuidString+".jpg" else {return nil}
+        guard let name=item.localName,name==URL(fileURLWithPath:name).lastPathComponent,
+              name.hasPrefix(item.id.uuidString+"."),let type=UTType(filenameExtension:URL(fileURLWithPath:name).pathExtension),type.conforms(to:.image) else {return nil}
         return directory.appendingPathComponent(name)
+    }
+    func importFile(_ url:URL) {
+        let access=url.startAccessingSecurityScopedResource()
+        defer {if access {url.stopAccessingSecurityScopedResource()}}
+        guard url.isFileURL,let info=try? url.resourceValues(forKeys:[.isRegularFileKey,.isSymbolicLinkKey,.fileSizeKey]),
+              info.isRegularFile==true,info.isSymbolicLink != true,(info.fileSize ?? Int.max)<=16_777_216,
+              let data=try? Data(contentsOf:url) else {feedback="请拖入 16 MB 以内的图片";return}
+        importImage(data,title:url.deletingPathExtension().lastPathComponent,source:url)
+    }
+    func importImage(_ data:Data,title:String="图片",source:URL?=nil) {
+        guard items.count<120 else {feedback="最多保留 120 项";return}
+        do {
+            let type=try ImageCollection.validated(data),id=UUID()
+            let name=id.uuidString+"."+(type.preferredFilenameExtension ?? "png")
+            try FileManager.default.createDirectory(at:directory,withIntermediateDirectories:true)
+            let local=directory.appendingPathComponent(name)
+            try data.write(to:local,options:.atomic)
+            let item=Aesthetic(id:id,title:String(title.prefix(240)),author:"",source:source ?? local,localName:name)
+            items.insert(item,at:0)
+            guard save() else {items.removeAll{$0.id==id};try? FileManager.default.removeItem(at:local);return}
+            feedback="";onAdd?()
+        } catch {feedback="未能读取图片，请检查格式或大小"}
+    }
+    func dragProvider(_ item:Aesthetic)->NSItemProvider {
+        guard let local=localURL(item),let data=try? Data(contentsOf:local),let type=try? ImageCollection.validated(data) else {return NSItemProvider()}
+        do {
+            let exports=FileManager.default.temporaryDirectory.appendingPathComponent("local.flowcloud-image-exports",isDirectory:true)
+            let old=(try? FileManager.default.contentsOfDirectory(at:exports,includingPropertiesForKeys:[.contentModificationDateKey])) ?? []
+            for url in old {
+                if let modified=try? url.resourceValues(forKeys:[.contentModificationDateKey]).contentModificationDate,Date().timeIntervalSince(modified)>7*86400 {try? FileManager.default.removeItem(at:url)}
+            }
+            let destination=exports.appendingPathComponent(UUID().uuidString,isDirectory:true)
+            try FileManager.default.createDirectory(at:destination,withIntermediateDirectories:true)
+            let title=item.title.components(separatedBy:CharacterSet(charactersIn:"/:\\").union(.controlCharacters)).joined(separator:" ").trimmingCharacters(in:.whitespacesAndNewlines)
+            let name=String((title.isEmpty ? "审美素材":title).prefix(80))+"."+(type.preferredFilenameExtension ?? local.pathExtension)
+            let exported=destination.appendingPathComponent(name)
+            try data.write(to:exported,options:.atomic)
+            let provider=NSItemProvider();provider.suggestedName=name
+            provider.registerDataRepresentation(forTypeIdentifier:UTType.fileURL.identifier,visibility:.all) {complete in complete(exported.dataRepresentation,nil);return nil}
+            provider.registerFileRepresentation(forTypeIdentifier:type.identifier,fileOptions:[],visibility:.all) {complete in complete(exported,false,nil);return nil}
+            provider.registerDataRepresentation(forTypeIdentifier:type.identifier,visibility:.all) {complete in complete(data,nil);return nil}
+            return provider
+        } catch {feedback="素材暂时无法拖出，请检查存储权限";return NSItemProvider()}
     }
     @discardableResult private func save() -> Bool {
         do {
@@ -105,7 +152,7 @@ enum ImageCollection {
                 guard let image=updated.image else {throw URLError(.cannotDecodeContentData)}
                 let data=try await ImageCollection.fetch(image,source:original.source)
                 guard !Task.isCancelled,let self,let index=self.items.firstIndex(where:{$0.id==id}) else {return}
-                let name=id.uuidString+".jpg"
+                let name=id.uuidString+"."+(try ImageCollection.validated(data).preferredFilenameExtension ?? "png")
                 try data.write(to:self.directory.appendingPathComponent(name),options:.atomic)
                 let previous=self.items[index]
                 updated.localName=name;updated.error="";self.items[index]=updated
@@ -136,33 +183,42 @@ struct AestheticsView: View {
     @ObservedObject var store: AestheticStore
     let requestKeyboard: () -> Void
     @Binding var interacting: Bool
+    var dropping = false
     @State private var draft=""
     @FocusState private var editing: Bool
     var body: some View {
-        VStack(spacing:12) {
+        VStack(spacing:16) {
             HStack(spacing:8) {
-                TextField("Pinterest / 花瓣 / 图片链接",text:$draft).textFieldStyle(.plain).focused($editing)
+                Image(systemName:"link").foregroundStyle(.secondary).frame(width:24)
+                TextField("粘贴图片或网页链接",text:$draft).textFieldStyle(.plain).focused($editing)
                     .onSubmit {store.add(draft);draft=""}
                     .simultaneousGesture(TapGesture().onEnded {requestKeyboard();editing=true})
                 Button {if let raw=NSPasteboard.general.string(forType:.string) {store.add(raw)}} label:{Image(systemName:"doc.on.clipboard")}.help("收藏剪贴板图片链接")
                 Button {store.add(draft);draft=""} label:{Image(systemName:"plus")}.help("添加审美收藏")
-            }.font(.system(size:12)).buttonStyle(QuietButton()).frame(height:32)
+            }.font(.system(size:12)).buttonStyle(QuietButton()).frame(height:36)
             if store.items.isEmpty {
-                VStack(spacing:8) {
-                    Image(systemName:"photo.on.rectangle").font(.system(size:26,weight:.light)).foregroundStyle(Color.cloudAccent)
-                    Text("收集喜欢的图").font(.system(size:12)).foregroundStyle(.secondary)
-                }.frame(maxWidth:.infinity).frame(height:80)
+                DropWell(active:dropping) {
+                    VStack(spacing:14) {
+                        DropArtwork(images:true,active:dropping)
+                        VStack(spacing:6) {
+                            Text(dropping ? "松手收集图片":"把喜欢的图收在这里").font(.system(size:14,weight:.medium))
+                            Text("拖入图片或链接 · 收藏后可拖出使用").font(.system(size:11)).foregroundStyle(.secondary)
+                        }
+                    }.frame(height:128)
+                }
             } else {
-                CompactScrollView(maximumHeight:240) {
+                DropWell(active:dropping) {
+                CompactScrollView(maximumHeight:220) {
                     LazyVGrid(columns:[GridItem(.flexible()),GridItem(.flexible())],spacing:12) {
                         ForEach(store.items) {item in
                             VStack(alignment:.leading,spacing:6) {
                                 Button {if let local=store.localURL(item) {NSWorkspace.shared.open(local)} else {NSWorkspace.shared.open(item.source)}} label: {
                                     Group {
-                                        if let url=store.localURL(item),let image=NSImage(contentsOf:url) {Image(nsImage:image).resizable().scaledToFill()}
+                                        if let url=store.localURL(item),let image=ImageCollection.thumbnail(url) {Image(nsImage:image).resizable().scaledToFill()}
                                         else {Image(systemName:item.error.isEmpty ? "photo":"arrow.clockwise").font(.system(size:24)).foregroundStyle(.secondary).frame(maxWidth:.infinity)}
                                     }.frame(height:90).frame(maxWidth:.infinity).clipped().clipShape(RoundedRectangle(cornerRadius:10))
                                 }.buttonStyle(QuietButton())
+                                    .onDrag {store.dragProvider(item)}
                                 Text(item.title).font(.system(size:11,weight:.medium)).lineLimit(1)
                                 HStack {
                                     Text(item.author.isEmpty ? item.source.host ?? "图片":item.author).lineLimit(1)
@@ -172,13 +228,13 @@ struct AestheticsView: View {
                                 if !item.error.isEmpty {Text(item.error).font(.system(size:10)).foregroundStyle(.orange).lineLimit(2)}
                             }.contextMenu {
                                 Button("打开来源") {NSWorkspace.shared.open(item.source)}
-                                Button("重新抓取") {store.refresh(item.id)}
+                                if !item.source.isFileURL {Button("重新抓取") {store.refresh(item.id)}}
                                 Button("保存来源到网页收藏") {_ = favoriteStore.add(item.source.absoluteString)}
                                 Button("删除图片") {store.remove(item.id)}
                             }
                         }
                     }
-                }
+                }}
                 HStack {Text("\(store.items.count) 张");Spacer();Button("全部清除",action:store.clear)}
                     .font(.system(size:10)).foregroundStyle(.secondary).buttonStyle(QuietButton())
             }

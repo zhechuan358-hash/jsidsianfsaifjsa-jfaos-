@@ -25,11 +25,26 @@ struct Snapshot: View {
         }.padding(.horizontal,24).padding(.bottom,24).frame(width:520,alignment:.top).background(light ? Color(white:0.88):Color(white:0.12))
     }
 }
-for (name,section,light) in [("转换-暗",PanelSection.conversion,false),("转换-亮",.conversion,true),("审美-暗",.aesthetics,false),("通知-暗",.notifications,false),("最小宽度-暗",.conversion,false)] {
+for (name,section,light) in [("转换-暗",PanelSection.conversion,false),("转换-亮",.conversion,true),("审美-暗",.aesthetics,false),("审美-亮",.aesthetics,true),("通知-暗",.notifications,false),("最小宽度-暗",.conversion,false),("拖入-暗",.conversion,false),("审美有图-暗",.aesthetics,false),("转换有文件-暗",.conversion,false),("任务步骤-暗",.notifications,false)] {
     model.preferredWidth=name.hasPrefix("最小宽度") ? 340:nil
+    model.paused=nil
     if name.hasPrefix("最小宽度") {model.paused=1500}
     UserDefaults.standard.set(light,forKey:"lightAppearance")
     model.section=section
+    model.dragTarget=name.hasPrefix("拖入")
+    if name.hasPrefix("审美有图") {
+        let bitmap=NSBitmapImageRep(bitmapDataPlanes:nil,pixelsWide:180,pixelsHigh:120,bitsPerSample:8,samplesPerPixel:4,hasAlpha:true,isPlanar:false,colorSpaceName:.deviceRGB,bytesPerRow:0,bitsPerPixel:0)!
+        for y in 0..<120 {for x in 0..<180 {bitmap.setColor(NSColor(calibratedRed:Double(x)/180,green:0.65,blue:Double(y)/120,alpha:1),atX:x,y:y)}}
+        MainActor.assumeIsolated {aestheticStore.importImage(bitmap.representation(using:.png,properties:[:])!,title:"透明色彩素材")}
+    }
+    if name.hasPrefix("转换有文件") {
+        let file=fixtureDirectory.appendingPathComponent("方案说明.txt")
+        try "设计说明".write(to:file,atomically:true,encoding:.utf8)
+        conversionStore.add([file])
+    }
+    if name.hasPrefix("任务步骤") {
+        model.reportedTasks=[ReportedTask(id:"preview",client:"TRAE",plan:StagePlan("FlowCloud 体验优化\n2\n界面与层级\n验证拖入和拖出\n构建与同步\n")!,file:fixtureDirectory.appendingPathComponent("preview.task"))]
+    }
     let host=NSHostingView(rootView:Snapshot(section:section,light:light))
     host.frame=NSRect(x:0,y:0,width:520,height:420)
     let window=NSWindow(contentRect:host.frame,styleMask:.borderless,backing:.buffered,defer:false)
@@ -48,7 +63,7 @@ for (name,section,light) in [("转换-暗",PanelSection.conversion,false),("转�
 UserDefaults.standard.removeObject(forKey:"lightAppearance")
 '''
     swift=directory/'main.swift';swift.write_text(source)
-    files=['ConversionEngine.swift','Conversion.swift','Favorites.swift','Aesthetics.swift','PanelTheme.swift','TaskReports.swift','BrowserCapture.swift','BrowserInbox.swift','LiquidSurface.swift','DeviceConnections.swift','DevicePresentation.swift','ActivityGlyph.swift','ThinScrollBar.swift','FluidTabs.swift','HoverContext.swift']
+    files=['ConversionEngine.swift','Conversion.swift','Favorites.swift','Aesthetics.swift','DropWell.swift','LiveActivities.swift','PanelTheme.swift','TaskReports.swift','BrowserCapture.swift','BrowserInbox.swift','LiquidSurface.swift','DeviceConnections.swift','DevicePresentation.swift','ActivityGlyph.swift','ThinScrollBar.swift','FluidTabs.swift','HoverContext.swift']
     # All collection data and background callbacks stay in this temporary fixture.
     aesthetic=directory/'Aesthetics.swift'
     aesthetic.write_text((root/'Aesthetics.swift').read_text().replace('AestheticStore()}','AestheticStore(directory:fixtureDirectory.appendingPathComponent("images"))}'))

@@ -78,7 +78,7 @@ struct DeviceBadge: View {
                 Spacer(minLength:8)
                 Circle().fill(Color.cloudAccent).frame(width:4,height:4)
                 Text("已连接").font(.system(size: 11)).foregroundStyle(Color.primary.opacity(0.5))
-            }.padding(.horizontal, 10).frame(height: 42).frame(maxWidth:.infinity,alignment:.leading)
+            }.padding(.horizontal, 0).frame(height: 42).frame(maxWidth:.infinity,alignment:.leading)
                 .background(Color.primary.opacity(0.045), in: RoundedRectangle(cornerRadius: 12))
                 .contentShape(RoundedRectangle(cornerRadius: 12))
         }.buttonStyle(.plain)

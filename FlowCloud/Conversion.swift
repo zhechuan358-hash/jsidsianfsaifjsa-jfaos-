@@ -110,7 +110,7 @@ struct ConversionView: View {
     @ObservedObject var store: ConversionStore
     let owner: NSWindow
     @Binding var interacting: Bool
-    @State private var dropping=false
+    var dropping = false
     func chooseFiles() {
         interacting=true
         NSApp.activate(ignoringOtherApps:true)
@@ -172,39 +172,37 @@ struct ConversionView: View {
     }
     var body: some View {
         VStack(spacing:12) {
-            HStack {
-                Button(action:chooseFiles) {Label("加入文件",systemImage:"plus")}.buttonStyle(QuietButton())
+            HStack(spacing:12) {
+                Button(action:chooseFiles) {HStack(spacing:8) {Image(systemName:"plus").frame(width:24);Text("加入文件")}}.buttonStyle(QuietButton())
                 Spacer()
                 if !store.jobs.isEmpty {Button("全部清除",action:store.clear).buttonStyle(QuietButton()).foregroundStyle(.secondary)}
                 if store.busy {Button("取消",action:store.cancel).buttonStyle(.plain)}
-                else {Button("开始转换",action:store.start).buttonStyle(.plain).foregroundStyle(Color.cloudAccent).disabled(!store.jobs.contains{$0.kind != nil && [.ready,.failed,.cancelled].contains($0.status)})}
-            }.font(.system(size:12,weight:.medium)).padding(.horizontal,4)
+                else if !store.jobs.isEmpty {Button("开始转换",action:store.start).buttonStyle(QuietButton()).foregroundStyle(Color.cloudAccent).disabled(!store.jobs.contains{$0.kind != nil && [.ready,.failed,.cancelled].contains($0.status)})}
+            }.font(.system(size:12,weight:.medium)).frame(height:32)
             if store.jobs.isEmpty {
-                VStack(spacing:10) {
-                    Image(systemName:"arrow.triangle.2.circlepath").font(.system(size:26,weight:.light)).foregroundStyle(Color.cloudAccent)
-                    Text(dropping ? "松手加入转换":"拖入文件").font(.system(size:12))
-                }.frame(maxWidth:.infinity).frame(height:66)
+                DropWell(active:dropping) {
+                    VStack(spacing:14) {
+                        DropArtwork(active:dropping)
+                        VStack(spacing:6) {
+                            Text(dropping ? "松手加入转换":"拖入文件，换个格式").font(.system(size:14,weight:.medium))
+                            Text("PDF ↔ Word / Excel · 图片 · 音视频").font(.system(size:11)).foregroundStyle(.secondary)
+                        }
+                        Button("选择文件",action:chooseFiles).font(.system(size:12,weight:.medium)).foregroundStyle(Color.cloudAccent).buttonStyle(QuietButton())
+                    }.frame(height:148)
+                }
             } else {
+                DropWell(active:dropping) {
                 CompactScrollView(maximumHeight:210) {
                     VStack(spacing:8) {ForEach(store.jobs) {job in row(job)}}
-                }
+                }}
             }
-            HStack(spacing:6) {
-                Button(action:chooseDirectory) {Label(store.directory.lastPathComponent,systemImage:"folder")}.buttonStyle(.plain).lineLimit(1).disabled(store.busy)
+            HStack(spacing:8) {
+                Image(systemName:"folder").frame(width:24)
+                Button(action:chooseDirectory) {Text(store.directory.lastPathComponent)}.buttonStyle(QuietButton()).lineLimit(1).disabled(store.busy).help("更改输出文件夹")
                 Spacer()
+                Text("输出位置").foregroundStyle(.tertiary)
             }.font(.system(size:10)).foregroundStyle(Color.primary.opacity(0.5))
             if !store.feedback.isEmpty {Text(store.feedback).font(.system(size:10)).foregroundStyle(.orange)}
-            Text("PDF ↔ Word / Excel · 图片 · 音视频").font(.system(size:10)).foregroundStyle(.secondary).frame(maxWidth:.infinity,alignment:.leading)
-        }.padding(.horizontal,4).background(Color.cloudAccent.opacity(dropping ? 0.07:0),in:RoundedRectangle(cornerRadius:14))
-            .overlay {if dropping {RoundedRectangle(cornerRadius:14).strokeBorder(Color.cloudAccent.opacity(0.5),lineWidth:1).allowsHitTesting(false)}}
-            .onDrop(of:[UTType.fileURL.identifier],isTargeted:$dropping) {providers in
-                for provider in providers {
-                    provider.loadDataRepresentation(forTypeIdentifier:UTType.fileURL.identifier) {data,_ in
-                        guard let data,let url=URL(dataRepresentation:data,relativeTo:nil) else {return}
-                        DispatchQueue.main.async {store.add([url])}
-                    }
-                }
-                return !providers.isEmpty
-            }
+        }
     }
 }

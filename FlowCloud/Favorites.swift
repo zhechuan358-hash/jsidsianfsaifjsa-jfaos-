@@ -267,6 +267,13 @@ struct FavoritesView: View {
     private func add() {
         if store.add(draft) != nil { draft = "" }
     }
+    private func open(_ item: Favorite) {
+        guard let url = item.url else { selection = item.id; return }
+        guard NSWorkspace.shared.open(url) else { store.feedback = "无法打开链接，请重试"; return }
+        editing = false
+        interacting = false
+        fold()
+    }
     var body: some View {
         VStack(spacing: 10) {
             HStack(spacing: 8) {
@@ -291,9 +298,11 @@ struct FavoritesView: View {
                 ScrollView {
                     LazyVStack(spacing: 6) {
                         ForEach(store.items) { item in
-                            Button { selection = item.id } label: { card(item) }.buttonStyle(QuietButton())
+                            Button { open(item) } label: { card(item) }.buttonStyle(QuietButton())
+                                .accessibilityHint(item.url == nil ? "查看收藏内容" : "打开原网页")
                                 .popover(isPresented: Binding(get: { selection == item.id }, set: { if !$0 { selection = nil } })) { detail(item.id) }
                                 .contextMenu {
+                                    Button("查看详情") { selection = item.id }
                                     if let url = item.url {
                                         Button("打开原内容") { NSWorkspace.shared.open(url) }
                                         Button("重新抓取") { store.refresh(item.id) }.disabled(item.state == .fetching)

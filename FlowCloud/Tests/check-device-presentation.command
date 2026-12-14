@@ -2,7 +2,7 @@
 set -eu
 cd "$(dirname "$0")/.."
 {
-    cat DeviceConnections.swift DevicePresentation.swift
+    cat PanelTheme.swift DeviceConnections.swift DevicePresentation.swift
     cat <<'SWIFT'
 let presentation=DevicePresentation()
 let earphones=ConnectedDevice(id:"earphones",name:"耳机",symbol:"airpodspro")
