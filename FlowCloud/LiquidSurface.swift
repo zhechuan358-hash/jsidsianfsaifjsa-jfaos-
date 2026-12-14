@@ -24,7 +24,7 @@ struct JoinedSurface: Shape {
 struct LiquidSurface: ViewModifier {
     var neckWidth: CGFloat
     func body(content: Content) -> some View {
-        let shape=JoinedSurface(neckWidth:neckWidth)
+        let shape=RoundedRectangle(cornerRadius:25,style:.continuous)
         content
             .background(shape.fill(.black))
             .clipShape(shape)

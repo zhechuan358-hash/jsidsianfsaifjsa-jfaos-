@@ -168,7 +168,7 @@ struct NotificationVisit {
     let expires=Date().addingTimeInterval(5)
 }
 
-enum PanelSection { case notifications, shelf, favorites }
+enum PanelSection { case notifications, shelf, favorites, conversion }
 final class Monitor: ObservableObject {
     @Published var expanded = false
     @Published var section: PanelSection = .notifications
@@ -438,7 +438,8 @@ final class Trigger:NSButton {
     override func draggingEntered(_ sender:NSDraggingInfo)->NSDragOperation {
         guard !hidden, !model.busy, !dialogActive,
               sender.draggingPasteboard.canReadObject(forClasses:[NSURL.self,NSString.self],options:nil) else {return []}
-        model.section=sender.draggingPasteboard.canReadObject(forClasses:[NSURL.self],options:[.urlReadingFileURLsOnly:true]) ? .shelf:.favorites
+        let files=sender.draggingPasteboard.canReadObject(forClasses:[NSURL.self],options:[.urlReadingFileURLsOnly:true])
+        if model.section != .conversion || !files {model.section=files ? .shelf:.favorites}
         model.dragTarget=true
         interaction.open(now:ProcessInfo.processInfo.systemUptime,allowance:3)
         expand(true)
@@ -450,7 +451,10 @@ final class Trigger:NSButton {
     override func performDragOperation(_ sender:NSDraggingInfo)->Bool {
         model.dragTarget=false
         let urls=sender.draggingPasteboard.readObjects(forClasses:[NSURL.self],options:[.urlReadingFileURLsOnly:true]) as? [URL] ?? []
-        if !urls.isEmpty {return model.stash(urls)}
+        if !urls.isEmpty {
+            if model.section == .conversion {conversionStore.add(urls);return true}
+            return model.stash(urls)
+        }
         if let text=sender.draggingPasteboard.string(forType:.string) ?? sender.draggingPasteboard.string(forType:.URL) {
             return favoriteStore.add(text) != nil
         }
@@ -535,10 +539,10 @@ func track() {
     }
     let p=NSEvent.mouseLocation, r=hitPanel.frame
     let x=abs(p.x-r.midX), y=r.maxY-p.y
-    // The surface touches the notch; its visible bounds are also its hit area.
-    let overTrigger=y>=0 && y<=r.height+5 && x<r.width/2
-    let overCard=model.expanded && x<model.contentWidth/2 && y>=r.height && y<=r.height+model.surfaceHeight
-    let overPreview=(model.banner || devicePresentation.current != nil) && x<model.previewWidth/2 && y>=r.height && y<=r.height+(model.banner ? 44:DevicePresentation.height)
+    // Bridge the 8 pt gap for hover; clicks in the gap pass through.
+    let overTrigger=y>=0 && y<=r.height+13 && x<r.width/2
+    let overCard=model.expanded && x<model.contentWidth/2 && y>=r.height+8 && y<=r.height+8+model.surfaceHeight
+    let overPreview=(model.banner || devicePresentation.current != nil) && x<model.previewWidth/2 && y>=r.height+8 && y<=r.height+8+(model.banner ? 44:DevicePresentation.height)
     flowPanel.ignoresMouseEvents = !overPreview && !overCard && !(overTrigger && y<=r.height)
     switch interaction.update(now:ProcessInfo.processInfo.systemUptime,trigger:overTrigger,card:overCard || model.dragTarget || model.favoriteInteraction || model.resizing || Date()<model.contentUntil,expanded:model.expanded,dragging:NSEvent.pressedMouseButtons != 0,hoverAllowed:hoverContext.allowed) {
     case .show: expand(true)
@@ -999,6 +1003,7 @@ struct NotchSilhouette: Shape {
 struct Wing:View {
     @ObservedObject var m:Monitor
     @ObservedObject private var connections = devicePresentation
+    @ObservedObject private var converter = conversionStore
     var body:some View {
         HStack(spacing:0){
             Group {
@@ -1010,6 +1015,7 @@ struct Wing:View {
                 } else if m.chat {ActivityGlyph(size:21)}
                 else if m.fraction != nil && (!m.task.isEmpty || m.paused == nil) {ActivityGlyph(size:20)}
                 else if m.fraction != nil {SourceIcon(source:m.activeSource,size:20)}
+                else if converter.busy {ActivityGlyph(size:20)}
                 else if m.banner, let latest=m.preview {SourceIcon(source:latest.source,size:20)}
                 else if !m.expanded, let event=connections.current {
                     Image(systemName:event.device.symbol).font(.system(size:17,weight:.medium)).foregroundStyle(.mint)
@@ -1025,7 +1031,7 @@ struct Wing:View {
                 }
             }.frame(width:44)
             Color.clear.frame(width:m.gap)
-            Text(m.showingAppNotice && (m.banner || m.expanded) ? m.power : (m.plan?.countLabel ?? (m.fraction == nil ? (m.hasNewContent && m.shelf && !m.files.isEmpty ? "\(m.files.count) 项" : m.power) : m.detail)))
+            Text(m.showingAppNotice && (m.banner || m.expanded) ? m.power : (m.plan?.countLabel ?? (m.fraction == nil ? (converter.busy ? "\(converter.pending.count) 项" : (m.hasNewContent && m.shelf && !m.files.isEmpty ? "\(m.files.count) 项" : m.power)) : m.detail)))
                 .font(.system(size:11,weight:.medium,design:.rounded)).monospacedDigit()
                 .foregroundStyle(m.plugged || m.hasActivity ? Color.mint:Color.white)
                 .frame(width:44)
@@ -1065,6 +1071,7 @@ struct NotchSlide:ViewModifier,Animatable {
 }
 struct Cloud:View {
     @ObservedObject var m:Monitor
+    @ObservedObject private var converter = conversionStore
     @ObservedObject private var favorites = favoriteStore
     @ObservedObject private var devices = deviceWatcher
     @ObservedObject private var connections = devicePresentation
@@ -1099,48 +1106,35 @@ struct Cloud:View {
         }.padding(.leading,PanelGrid.inset).padding(.trailing,PanelGrid.trailing).frame(height:24)
     }
     var activity:some View {
-        VStack(spacing:7) {
+        VStack(spacing:10) {
             if let plan=m.plan {
-                JumpRow(source:Source(plan.destination,"list.bullet"),title:plan.title,details:plan.summary,iconSize:30) {
-                    VStack(alignment:.leading,spacing:4) {
-                        HStack {
-                            Text(plan.title).font(.system(size:13,weight:.semibold)).lineLimit(1).truncationMode(.middle)
-                            Spacer(minLength:6)
-                            ActivityGlyph(size:19,active:m.expanded)
-                            Text(plan.countLabel).monospacedDigit().foregroundStyle(.mint)
-                        }
-                        Text(plan.steps[plan.current]).lineLimit(1)
-                        HStack(spacing:4) {
-                            ForEach(plan.steps.indices,id:\.self) {index in
-                                Capsule().fill(index < plan.current ? Color.mint : (index == plan.current ? Color.blue:Color.white.opacity(0.12)))
-                                    .frame(height:3)
-                            }
-                        }
+                JumpRow(source:Source(plan.destination,"list.bullet"),title:plan.title,details:plan.summary,iconSize:24) {
+                    HStack(spacing:8) {
+                        Text(plan.title).lineLimit(1).truncationMode(.middle)
+                        Spacer(minLength:4)
+                        ActivityGlyph(size:16,active:m.expanded)
+                        taskTag(plan.countLabel)
                     }
-                }
+                }.frame(minHeight:38)
             }
             if m.chat && m.plan?.destination.link?.scheme != "codex" && (m.task.isEmpty || m.jobSource.destination.link?.scheme != "codex") {
                 JumpRow(source:.chat,title:"ChatGPT",iconSize:26) {
                     HStack(spacing:6) {
                         Text("ChatGPT")
                         Spacer(minLength:4)
-                        ActivityGlyph(size:19,active:m.expanded)
-                        Text("正在处理").foregroundStyle(.mint).lineLimit(1)
+                        ActivityGlyph(size:16,active:m.expanded)
+                        taskTag("生成中")
                     }
                 }
             }
             if m.fraction != nil {
                 HStack {
                     JumpRow(source:m.activeSource,title:m.title,details:m.task.isEmpty ? "本轮专注剩余 "+m.detail:m.title+" · "+m.detail,iconSize:26) {
-                        VStack(spacing:4) {
-                            HStack {
-                                Text(m.title).lineLimit(1)
-                                Spacer()
-                                ActivityGlyph(size:19,active:m.expanded && (!m.task.isEmpty || m.paused == nil))
-                                Text(m.detail).monospacedDigit().foregroundStyle(.mint)
-                            }
-                            ProgressView(value:m.fraction ?? 0).progressViewStyle(.linear).tint(.mint)
-                                .animation(reduce ? nil:.smooth,value:m.fraction)
+                        HStack(spacing:8) {
+                            Text(m.title).lineLimit(1).truncationMode(.middle)
+                            Spacer(minLength:4)
+                            ActivityGlyph(size:16,active:m.expanded && (!m.task.isEmpty || m.paused == nil))
+                            taskTag(m.detail)
                         }
                     }
                     if !m.task.isEmpty {
@@ -1153,11 +1147,16 @@ struct Cloud:View {
                     HStack {
                         Text(m.paused == nil ? "专注中":"已暂停")
                         Spacer()
-                        Text(m.focusDetail).monospacedDigit().foregroundStyle(.mint)
+                        taskTag(m.focusDetail)
                     }
                 }
             }
         }.font(.system(size:12,weight:.medium)).padding(.leading,PanelGrid.inset).padding(.trailing,PanelGrid.trailing)
+    }
+    func taskTag(_ text:String)->some View {
+        Text(text).font(.system(size:10,weight:.medium)).monospacedDigit().lineLimit(1)
+            .foregroundStyle(.mint).padding(.horizontal,9).padding(.vertical,5)
+            .background(.mint.opacity(0.1),in:Capsule())
     }
     var footer:some View {
         HStack(spacing:12) {
@@ -1246,6 +1245,24 @@ struct Cloud:View {
     var notificationContent:some View {
         VStack(spacing:14) {
                 if m.hasActivity { activity }
+                if !converter.pending.isEmpty {
+                    VStack(spacing:10) {
+                        ForEach(converter.pending) {job in
+                            Button {
+                                converter.select(job.id)
+                                m.section = .conversion
+                            } label: {
+                                HStack(spacing:8) {
+                                    Image(systemName:"arrow.triangle.2.circlepath").foregroundStyle(.mint).frame(width:PanelGrid.slot)
+                                    Text(job.source.lastPathComponent).lineLimit(1).truncationMode(.middle)
+                                    Spacer(minLength:4)
+                                    taskTag(job.status.rawValue+" · "+job.target.label)
+                                    Image(systemName:"chevron.right").font(.system(size:10,weight:.semibold)).foregroundStyle(.white.opacity(0.5))
+                                }.frame(minHeight:38).contentShape(Rectangle())
+                            }.buttonStyle(QuietButton())
+                        }
+                    }.font(.system(size:12,weight:.medium)).padding(.leading,PanelGrid.inset).padding(.trailing,PanelGrid.trailing)
+                }
                 if !devices.connected.isEmpty {
                     VStack(spacing:6) {
                         ForEach(devices.connected) {device in
@@ -1260,7 +1277,7 @@ struct Cloud:View {
                             row(entry).frame(height:56)
                         }
                     }.padding(.leading,PanelGrid.inset).padding(.trailing,PanelGrid.trailing)
-                } else if !m.hasActivity && devices.connected.isEmpty {
+                } else if !m.hasActivity && converter.pending.isEmpty && devices.connected.isEmpty {
                     VStack(spacing:9) {
                         Image(systemName:"bell").font(.system(size:24,weight:.light)).foregroundStyle(.white.opacity(0.4))
                         Text("暂无通知").font(.system(size:12)).foregroundStyle(.white.opacity(0.55))
@@ -1271,11 +1288,12 @@ struct Cloud:View {
     var content:some View {
         VStack(spacing:20) {
             sections
-            if m.section == .favorites {FavoritesView(store:favorites,interacting:Binding(get:{m.favoriteInteraction},set:{m.favoriteInteraction=$0}),requestKeyboard:{NSApp.activate(ignoringOtherApps:true);flowPanel.makeKeyAndOrderFront(nil)},owner:flowPanel)}
+            if m.section == .conversion {ConversionView(store:converter,owner:flowPanel,interacting:Binding(get:{m.favoriteInteraction},set:{m.favoriteInteraction=$0}))}
+            else if m.section == .favorites {FavoritesView(store:favorites,interacting:Binding(get:{m.favoriteInteraction},set:{m.favoriteInteraction=$0}),requestKeyboard:{NSApp.activate(ignoringOtherApps:true);flowPanel.makeKeyAndOrderFront(nil)},owner:flowPanel)}
             else if m.shelf {shelfContent}
             else {CompactScrollView {notificationContent}}
             footer
-        }.padding(.horizontal,24).padding(.top,36).padding(.bottom,20)
+        }.padding(.horizontal,24).padding(.top,16).padding(.bottom,20)
         .animation(motion,value:m.messages.count)
         .animation(motion,value:m.hasActivity)
         .animation(motion,value:m.files.count)
@@ -1332,6 +1350,7 @@ struct Cloud:View {
                 .accessibilityHidden(!m.expanded && !m.banner && !showingDevice)
         }
 
+        .padding(.top,8)
         .clipped()
         .animation(motion,value:m.expanded)
         .animation(motion,value:m.banner)
@@ -1359,7 +1378,9 @@ struct FileDrop:DropDelegate {
     let m:Monitor
     func validateDrop(info:DropInfo)->Bool {info.hasItemsConforming(to:[UTType.fileURL.identifier,UTType.url.identifier,UTType.plainText.identifier]) && !m.busy && !dialogActive}
     func dropEntered(info:DropInfo) {
-        m.section=info.hasItemsConforming(to:[UTType.fileURL.identifier]) ? .shelf:.favorites
+        if m.section != .conversion || !info.hasItemsConforming(to:[UTType.fileURL.identifier]) {
+            m.section=info.hasItemsConforming(to:[UTType.fileURL.identifier]) ? .shelf:.favorites
+        }
         m.dragTarget=true
         interaction.open(now:ProcessInfo.processInfo.systemUptime,allowance:3)
         expand(true)
@@ -1383,14 +1404,16 @@ struct FileDrop:DropDelegate {
             return !providers.isEmpty
         }
         let providers=info.itemProviders(for:[UTType.fileURL.identifier])
-        for provider in providers.prefix(8) {
+        let converting=m.section == .conversion
+        for provider in providers.prefix(converting ? 20:8) {
             provider.loadDataRepresentation(forTypeIdentifier:UTType.fileURL.identifier) {data,error in
                 DispatchQueue.main.async {
                     guard let data,let url=URL(dataRepresentation:data,relativeTo:nil),url.isFileURL else {
                         m.fileFeedback="未能读取文件，请重新拖入"
                         return
                     }
-                    m.stash([url])
+                    if converting {conversionStore.add([url])}
+                    else {m.stash([url])}
                 }
             }
         }
