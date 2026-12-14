@@ -116,12 +116,90 @@ enum ClientSignal:Equatable {
     }
 }
 
+struct NotificationSource:Hashable {
+    let bundleIdentifier:String
+    let name:String
+    let aliases:Set<String>
+    static func normalized(_ value:String)->String {
+        value.trimmingCharacters(in:.whitespacesAndNewlines).lowercased()
+    }
+    static func resolve(metadata:[String],headers:[String],sources:[NotificationSource])->NotificationSource? {
+        let tokens=Set(metadata.flatMap{$0.components(separatedBy:CharacterSet.alphanumerics.union(CharacterSet(charactersIn:"._-")).inverted)}.map(normalized))
+        if let source=sources.first(where:{tokens.contains(normalized($0.bundleIdentifier))}) {return source}
+        let names=Set(metadata.map(normalized))
+        if let source=sources.first(where:{!$0.aliases.isDisjoint(with:names)}) {return source}
+        // Only the app header may identify the sender; never search message bodies.
+        guard let header=headers.first else {return nil}
+        let matches=sources.filter{$0.aliases.contains(normalized(header))}
+        return matches.count==1 ? matches[0]:nil
+    }
+}
+struct NotificationKey:Hashable {
+    let bundleIdentifier:String
+    let text:String
+}
+struct SystemNotice:Hashable {
+    let source:NotificationSource
+    let text:String
+    var key:NotificationKey {NotificationKey(bundleIdentifier:source.bundleIdentifier,text:text)}
+}
+struct NotificationStream {
+    private var visible=Set<NotificationKey>()
+    private var recent=[NotificationKey:Double]()
+    mutating func receive(_ notices:[SystemNotice],now:Double)->[SystemNotice] {
+        recent=recent.filter{now-$0.value<10}
+        var next=Set<NotificationKey>(),fresh=[SystemNotice]()
+        for notice in notices {
+            let key=notice.key
+            guard next.insert(key).inserted else {continue}
+            if !visible.contains(key),recent[key]==nil {fresh.append(notice)}
+            recent[key]=now
+        }
+        visible=next
+        return fresh
+    }
+}
+struct NotificationVisit {
+    let id=UUID()
+    let bundleIdentifier:String
+    let entries:Set<UUID>
+    let expires=Date().addingTimeInterval(5)
+}
+
 final class Monitor: ObservableObject {
     @Published var expanded = false
     @Published var bar: CGFloat = 32
     @Published var gap: CGFloat = 180
     @Published var messages: [Entry] = []
-    @Published var linked=UserDefaults.standard.bool(forKey:"connectApps")
+    @Published var linked=(UserDefaults.standard.object(forKey:"connectApps") as? Bool) ?? true
+    @Published var notificationFocus:String?
+    var visibleMessages:[Entry] {
+        let group=notificationFocus.flatMap{focus in messages.contains{$0.source.group==focus} ? focus:nil} ?? messages.first?.source.group
+        return messages.filter{$0.source.group==group}
+    }
+    var showingAppNotice:Bool {visibleMessages.first?.notificationKey != nil}
+    func selectNotification() {notificationFocus=visibleMessages.first?.source.group}
+    func clearVisibleNotifications() {
+        let ids=Set(visibleMessages.map(\.id))
+        messages.removeAll{ids.contains($0.id)}
+        notificationFocus=nil
+        banner=false
+    }
+    var pendingVisit:NotificationVisit?
+    func beginVisit(_ bundleIdentifier:String)->NotificationVisit {
+        let visit=NotificationVisit(bundleIdentifier:bundleIdentifier,entries:Set(messages.filter{$0.notificationKey?.bundleIdentifier==bundleIdentifier}.map(\.id)))
+        pendingVisit=visit
+        return visit
+    }
+    func finishVisit(_ bundleIdentifier:String) {
+        guard let visit=pendingVisit else {return}
+        guard Date()<visit.expires else {pendingVisit=nil;return}
+        guard visit.bundleIdentifier==bundleIdentifier else {return}
+        pendingVisit=nil
+        messages.removeAll{visit.entries.contains($0.id)}
+        notificationFocus=nil
+        fold()
+    }
     @Published var signal:ClientSignal = .checking
     @Published var trusted=AXIsProcessTrusted()
     @Published var plan:StagePlan?
@@ -153,7 +231,7 @@ final class Monitor: ObservableObject {
     }
 
     @Published var transient:Entry?
-    var preview:Entry? { transient ?? messages.first }
+    var preview:Entry? { transient ?? visibleMessages.first }
     @Published var banner=false {
         didSet { if !banner && transient != nil { transient=nil } }
     }
@@ -172,8 +250,8 @@ final class Monitor: ObservableObject {
     var activeSource:Source {
         task.isEmpty ? Source(.detail,"timer",.orange):jobSource
     }
-    func alert(_ text:String,_ source:Source=Source(),_ details:String="",snapshot:Data?=nil, ephemeral:Bool=false) {
-        let item=Entry(text:text,source:source,details:details,snapshot:snapshot)
+    func alert(_ text:String,_ source:Source=Source(),_ details:String="",snapshot:Data?=nil, ephemeral:Bool=false,notificationKey:NotificationKey?=nil) {
+        let item=Entry(text:text,source:source,details:details,snapshot:snapshot,notificationKey:notificationKey)
         if ephemeral || source.destination == .battery {
             guard !expanded, !banner || transient != nil else {return}
             transient=item
@@ -183,6 +261,7 @@ final class Monitor: ObservableObject {
         }
         transient=nil
         messages.insert(item,at:0)
+        if !expanded {notificationFocus=source.group}
         if messages.count > 30 { messages.removeLast() }
         if snapshot != nil {
             var bytes=0
@@ -331,6 +410,7 @@ var interaction=NotchInteraction()
 var dialogActive=false
 func expand(_ show: Bool) {
     guard model.expanded != show else {return}
+    if show {model.selectNotification()}
     model.expanded=show
     model.banner=false
     if !show {flowPanel.ignoresMouseEvents=true}
@@ -428,6 +508,7 @@ struct Entry:Identifiable {
     let source:Source
     let details:String
     let snapshot:Data?
+    var notificationKey:NotificationKey?=nil
 }
 
 struct Source:Equatable {
@@ -443,15 +524,13 @@ struct Source:Equatable {
         let id=NSWorkspace.shared.urlForApplication(withBundleIdentifier:"com.openai.codex") == nil ? "com.openai.chat":"com.openai.codex"
         return Source(.application(id),"bubble.left.fill")
     }
-    static func banner(_ title:String)->Source {
-        // Match a source name only. Message bodies are never treated as links.
-        let name=title.components(separatedBy:" · ").first?.trimmingCharacters(in:.whitespacesAndNewlines) ?? ""
-        if ["微信","wechat","weixin"].contains(name.lowercased()) {return Source(.application("com.tencent.xinWeChat"))}
-        if name=="ChatGPT" {return .chat}
-        if let id=NSWorkspace.shared.runningApplications.first(where:{
-            $0.activationPolicy == .regular && $0.localizedName==name && !$0.isTerminated
-        })?.bundleIdentifier {return Source(.application(id))}
-        return Source()
+    var group:String {
+        if case .application(let id)=destination {return id}
+        return "local.flowcloud"
+    }
+    var name:String? {
+        guard case .application=destination,let url=badgeURL else {return nil}
+        return FileManager.default.displayName(atPath:url.path).replacingOccurrences(of:".app",with:"")
     }
     var icon:NSImage? {
         if case .file(let path)=destination {
@@ -474,16 +553,26 @@ struct Source:Equatable {
         default:return nil
         }
     }
-    func open(_ title:String,details:String="") {
-        fold()
-        model.banner=false
+    func open(_ title:String,details:String="",notificationApp:String?=nil) {
+        if notificationApp==nil {fold();model.banner=false}
         switch destination {
         case .detail:
             showTaskInfo(title,details.isEmpty ? "没有附带可打开的链接。":details)
-        case .application:
+        case .application(let id):
             guard let url=badgeURL else {showTaskInfo(title,"未找到对应应用。");return}
-            NSWorkspace.shared.openApplication(at:url,configuration:.init()){ _,err in
-                if err != nil {DispatchQueue.main.async {showTaskInfo(title,"应用暂时无法打开。")}}
+            let visit=notificationApp==id ? model.beginVisit(id):nil
+            let config=NSWorkspace.OpenConfiguration()
+            config.activates=true
+            NSWorkspace.shared.openApplication(at:url,configuration:config){ running,err in
+                DispatchQueue.main.async {
+                    if err != nil {
+                        if model.pendingVisit?.id==visit?.id {model.pendingVisit=nil}
+                        showTaskInfo(title,"应用暂时无法打开。")
+                    } else if let visit,model.pendingVisit?.id==visit.id,
+                              running?.isActive==true || NSWorkspace.shared.frontmostApplication?.bundleIdentifier==id {
+                        model.finishVisit(id)
+                    }
+                }
             }
         case .file(let path):
             let url=path.resolvingSymlinksInPath()
@@ -548,6 +637,7 @@ struct JumpRow<Content:View>:View {
     let title:String
     var details:String=""
     var snapshot:Data?=nil
+    var notificationApp:String?=nil
     var iconSize:CGFloat=29
     @ViewBuilder var content:()->Content
     @State private var hovering=false
@@ -568,7 +658,7 @@ struct JumpRow<Content:View>:View {
                 preview.addButton(withTitle:"再次复制")
                 NSApp.activate(ignoringOtherApps:true)
                 if preview.runModal() == .alertSecondButtonReturn {copyScreenshot(snapshot)}
-            } else {source.open(title,details:details)}
+            } else {source.open(title,details:details,notificationApp:notificationApp)}
         } label:{
             HStack(spacing:PanelGrid.gap) {
                 SourceIcon(source:source,size:iconSize).frame(width:PanelGrid.slot)
@@ -589,16 +679,42 @@ func field(_ el:AXUIElement,_ name:String)->CFTypeRef? {
     AXUIElementCopyAttributeValue(el,name as CFString,&value)
     return value
 }
-func inspectBanners(_ pid:pid_t)->Set<String>? {
+func notificationSources()->[NotificationSource] {
+    let known:[String:Set<String>]=[
+        "com.tencent.xinWeChat":["微信","wechat","weixin"],
+        "com.electron.lark":["飞书","feishu","lark"],
+        "com.openai.chat":["chatgpt"],"com.openai.codex":["codex"]
+    ]
+    let ws=NSWorkspace.shared
+    var urls=known.keys.compactMap{ws.urlForApplication(withBundleIdentifier:$0)}
+    urls+=ws.runningApplications.filter{$0.activationPolicy == .regular}.compactMap(\.bundleURL)
+    for directory in [URL(fileURLWithPath:"/Applications"),FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Applications")] {
+        if let files=try? FileManager.default.contentsOfDirectory(at:directory,includingPropertiesForKeys:nil) {
+            urls+=files.filter{$0.pathExtension=="app"}
+        }
+    }
+    var seen=Set<String>()
+    return urls.compactMap {url in
+        guard let bundle=Bundle(url:url),let id=bundle.bundleIdentifier,id != "local.flowcloud",seen.insert(id).inserted else {return nil}
+        let names=[bundle.localizedInfoDictionary?["CFBundleDisplayName"] as? String,
+                   bundle.infoDictionary?["CFBundleDisplayName"] as? String,
+                   bundle.localizedInfoDictionary?["CFBundleName"] as? String,
+                   bundle.infoDictionary?["CFBundleName"] as? String,
+                   FileManager.default.displayName(atPath:url.path).replacingOccurrences(of:".app",with:"")].compactMap{$0}.filter{!$0.isEmpty}
+        let aliases=Set(names.map(NotificationSource.normalized)).union(known[id] ?? [])
+        return NotificationSource(bundleIdentifier:id,name:names.first ?? url.deletingPathExtension().lastPathComponent,aliases:aliases)
+    }
+}
+func inspectBanners(_ pid:pid_t,sources:[NotificationSource])->[SystemNotice]? {
     let root=AXUIElementCreateApplication(pid)
     AXUIElementSetMessagingTimeout(root,0.12)
     guard let windows=field(root,"AXWindows") as? [AXUIElement] else {return nil}
-    var found=Set<String>()
+    var found=[SystemNotice]()
     let end=Date().addingTimeInterval(0.55)
     func compact(_ node:AXUIElement)->Bool {
         guard let raw=field(node,"AXSize"), CFGetTypeID(raw)==AXValueGetTypeID() else {return false}
         var size=CGSize.zero
-        return AXValueGetValue(raw as! AXValue,.cgSize,&size) && (180...640).contains(size.width) && (32...360).contains(size.height)
+        return AXValueGetValue(raw as! AXValue,.cgSize,&size) && (280...640).contains(size.width) && (32...360).contains(size.height)
     }
     func children(_ node:AXUIElement)->[AXUIElement] {
         (field(node,"AXChildren") as? [AXUIElement]) ?? []
@@ -607,10 +723,14 @@ func inspectBanners(_ pid:pid_t)->Set<String>? {
         for key in ["AXValue","AXTitle","AXDescription"] {
             if let raw=field(node,key) as? String {
                 let value=raw.trimmingCharacters(in:.whitespacesAndNewlines)
-                if !value.isEmpty {return String(value.prefix(64))}
+                if !value.isEmpty {return String(value.prefix(160))}
             }
         }
         return nil
+    }
+    func excluded(_ node:AXUIElement)->Bool {
+        let id=(field(node,"AXIdentifier") as? String ?? "").lowercased()
+        return id.contains("history") || id.contains("widget") || id.contains("notificationcenterlist")
     }
     var remaining=360
     for window in windows.prefix(12) {
@@ -618,29 +738,32 @@ func inspectBanners(_ pid:pid_t)->Set<String>? {
         while let (node,depth)=stack.popLast() {
             remaining-=1
             guard remaining>0, Date()<end else {return found.isEmpty ? nil : found}
+            if excluded(node) {continue}
             let id=(field(node,"AXIdentifier") as? String ?? "").lowercased()
             // Never scan notification history or widgets as live messages.
-            if id.contains("history") || id.contains("widget") || id.contains("notificationcenterlist") {continue}
             let identified=id.contains("banner") || id.contains("notificationshortlook")
             if !(depth==0 || identified) || !compact(node) {
                 if depth<6 {stack.append(contentsOf:children(node).prefix(32).reversed().map{($0,depth+1)})}
                 continue
             }
-            var nodes=[node], labels=[String](), fallback:String?
-            while let el=nodes.popLast() {
+            var nodes=[(node,0)], labels=[String](), metadata=[String]()
+            while let (el,level)=nodes.popLast() {
                 remaining-=1
                 guard remaining>0, Date()<end else {return found.isEmpty ? nil : found}
+                if excluded(el) {continue}
                 let role=field(el,"AXRole") as? String
+                if let identifier=field(el,"AXIdentifier") as? String {metadata.append(String(identifier.prefix(256)))}
                 if role=="AXStaticText" || role=="AXHeading" {
-                    if let text=label(el), !labels.contains(text) {labels.append(text)}
-                    if labels.count==3 {break}
-                } else if role=="AXGroup" && fallback==nil {
-                    fallback=label(el)
+                    if labels.count<6,let text=label(el), !labels.contains(text) {labels.append(text)}
+                } else if role=="AXImage" {
+                    if let text=label(el) {metadata.append(text)}
                 }
-                nodes.append(contentsOf:children(el).prefix(48).reversed())
+                if level<10 {nodes.append(contentsOf:children(el).prefix(48).reversed().map{($0,level+1)})}
             }
-            if labels.isEmpty, let fallback {labels=[fallback]}
-            if !labels.isEmpty {found.insert(labels.joined(separator:" · "))}
+            if !labels.isEmpty,let source=NotificationSource.resolve(metadata:metadata,headers:labels,sources:sources) {
+                let content=labels.filter{!source.aliases.contains(NotificationSource.normalized($0))}
+                found.append(SystemNotice(source:source,text:([source.name]+content).joined(separator:" · ")))
+            }
         }
     }
     return found
@@ -673,7 +796,9 @@ func taskSignal(_ pid:pid_t)->ClientSignal {
     return seenButton ? .idle:.limited
 }
 
-var reading=false, prior=Set<String>(), misses=0, generation=0
+var reading=false, misses=0, generation=0
+var noticeStream=NotificationStream()
+var noticeSources=notificationSources()
 var checkingBanner=false
 let noticeStatus=NSMenuItem(title:"正在检查通知",action:nil,keyEquivalent:"")
 func reportNotice(_ state:String) {
@@ -689,16 +814,18 @@ func updateBanners(){
     guard let center=NSRunningApplication.runningApplications(withBundleIdentifier:"com.apple.notificationcenterui").first?.processIdentifier else {reportNotice("第三方通知 · 未找到通知中心");return}
     checkingBanner=true
     let cycle=generation
+    let sources=noticeSources
     DispatchQueue.global(qos:.utility).async {
-        let result=inspectBanners(center)
+        let result=inspectBanners(center,sources:sources)
         DispatchQueue.main.async {
             checkingBanner=false
             guard cycle==generation,model.linked,AXIsProcessTrusted() else {return}
             guard let items=result else {reportNotice("第三方通知 · 暂时无法读取横幅");return}
             if !items.isEmpty {reportNotice("第三方通知 · 已检测到横幅")}
             else if noticeStatus.title != "第三方通知 · 已检测到横幅" {reportNotice("第三方通知 · 等待系统横幅")}
-            for item in items.subtracting(prior) {model.alert(String(item.prefix(90)),Source.banner(item),item)}
-            prior=items
+            for item in noticeStream.receive(items,now:ProcessInfo.processInfo.systemUptime) {
+                model.alert(String(item.text.prefix(90)),Source(.application(item.source.bundleIdentifier)),item.text,notificationKey:item.key)
+            }
         }
     }
 }
@@ -707,7 +834,7 @@ func updateLinks(){
     if model.trusted != authorized {model.trusted=authorized;generation+=1}
     guard model.linked,authorized else {
         if model.signal != .checking {model.signal = .checking}
-        prior=[];misses=0
+        noticeStream=NotificationStream();misses=0
         return
     }
     guard !reading else {return}
@@ -753,7 +880,8 @@ struct Wing:View {
     var body:some View {
         HStack(spacing:0){
             Group {
-                if let plan=m.plan {
+                if m.showingAppNotice && (m.banner || m.expanded),let latest=m.preview {SourceIcon(source:latest.source,size:20)}
+                else if let plan=m.plan {
                     SourceIcon(source:Source(plan.destination,"list.bullet"),size:20)
                         .overlay(Circle().trim(from:0,to:CGFloat(plan.current)/CGFloat(plan.steps.count))
                         .stroke(.mint,style:StrokeStyle(lineWidth:1.6,lineCap:.round)).rotationEffect(.degrees(-90)).padding(-2))
@@ -767,7 +895,7 @@ struct Wing:View {
                 }
             }.frame(width:44)
             Color.clear.frame(width:m.gap)
-            Text(m.plan?.countLabel ?? (m.fraction == nil ? m.power : m.detail))
+            Text(m.showingAppNotice && (m.banner || m.expanded) ? m.power : (m.plan?.countLabel ?? (m.fraction == nil ? m.power : m.detail)))
                 .font(.system(size:11,weight:.medium,design:.rounded)).monospacedDigit()
                 .foregroundStyle(m.plugged || m.hasActivity ? Color.mint:Color.white)
                 .frame(width:44)
@@ -825,7 +953,7 @@ struct Cloud:View {
         }.buttonStyle(QuietButton(filled:true))
     }
     func row(_ e:Entry) -> some View {
-        JumpRow(source:e.source,title:e.text,details:e.details,snapshot:e.snapshot) {
+        JumpRow(source:e.source,title:e.text,details:e.details,snapshot:e.snapshot,notificationApp:e.notificationKey?.bundleIdentifier) {
             VStack(alignment:.leading,spacing:2) {
                 Text(e.text).font(.system(size:13,weight:.medium)).lineLimit(1).truncationMode(.middle)
                 HStack(spacing:6){
@@ -837,12 +965,15 @@ struct Cloud:View {
     }
     var heading:some View {
         HStack(spacing:PanelGrid.gap) {
-            Image(systemName:m.messages.isEmpty ? (m.hasActivity ? "list.bullet":"bell"):"bell.fill")
-                .font(.system(size:14,weight:.medium)).foregroundStyle(m.messages.isEmpty ? .white.opacity(0.72):Color.mint).frame(width:PanelGrid.slot)
-            Text(m.messages.isEmpty ? (m.hasActivity ? "任务进度":"暂无新通知"):"通知").font(.system(size:14,weight:.semibold))
-            if !m.messages.isEmpty {
-                Text(String(m.messages.count)).font(.caption).foregroundStyle(.secondary)
-                Button("清空"){m.messages.removeAll();m.banner=false}.buttonStyle(.plain).font(.caption).foregroundStyle(.secondary)
+            Image(systemName:m.visibleMessages.isEmpty ? (m.hasActivity ? "list.bullet":"bell"):"bell.fill")
+                .font(.system(size:14,weight:.medium)).foregroundStyle(m.visibleMessages.isEmpty ? .white.opacity(0.72):Color.mint).frame(width:PanelGrid.slot)
+            Text(m.visibleMessages.isEmpty ? (m.hasActivity ? "任务进度":"暂无新通知"):(m.visibleMessages.first?.source.name ?? "通知")).font(.system(size:14,weight:.semibold))
+            if !m.visibleMessages.isEmpty {
+                Text(String(m.visibleMessages.count)).font(.caption).foregroundStyle(.secondary)
+                Button("清空"){m.clearVisibleNotifications()}.buttonStyle(.plain).font(.caption).foregroundStyle(.secondary)
+                if let next=m.messages.first(where:{$0.source.group != m.visibleMessages.first?.source.group}) {
+                    Button("下一应用"){m.notificationFocus=next.source.group}.buttonStyle(.plain).font(.caption).foregroundStyle(.secondary)
+                }
             }
             Spacer()
             Button { actions.bridge() } label:{
@@ -921,15 +1052,15 @@ struct Cloud:View {
     var content:some View {
         VStack(spacing:10) {
             heading
-            if m.linked || m.hasActivity { activity }
-            if !m.messages.isEmpty {
+            if !m.showingAppNotice && (m.linked || m.hasActivity) { activity }
+            if !m.visibleMessages.isEmpty {
                 ScrollView {
                     VStack(spacing:0) {
-                        ForEach(m.messages){entry in
+                        ForEach(m.visibleMessages){entry in
                             row(entry).frame(height:44)
                         }
                     }.padding(.leading,PanelGrid.inset).padding(.trailing,PanelGrid.trailing)
-                }.frame(height:CGFloat(min(m.plan != nil ? 1 : (m.hasActivity ? 2:3),m.messages.count))*44).scrollBounceBehavior(.basedOnSize)
+                }.frame(height:CGFloat(min(m.showingAppNotice ? 3 : (m.plan != nil ? 1 : (m.hasActivity ? 2:3)),m.visibleMessages.count))*44).scrollBounceBehavior(.basedOnSize)
             }
             HStack(spacing:8) {
                 shortcut("截图","viewfinder",m.unavailable.contains(1) ? "":"⌥⌘S"){capture(false)}
@@ -999,12 +1130,16 @@ final class MenuActions: NSObject {
                 let url=URL(string:"x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility") {
                 NSWorkspace.shared.open(url)
             }
-        } else { model.messages=[];model.banner=false;model.signal = .checking;prior=[] }
+        } else { model.messages=[];model.notificationFocus=nil;model.pendingVisit=nil;model.banner=false;model.signal = .checking;noticeStream=NotificationStream() }
     }
     @objc func hitNotch(){
         let r=hitPanel.frame
         if let event=NSApp.currentEvent, event.type == .leftMouseUp,
            NSEvent.mouseLocation.x<r.minX+50 {
+            if model.showingAppNotice,let notice=model.preview {
+                notice.source.open(notice.text,details:notice.details,notificationApp:notice.notificationKey?.bundleIdentifier)
+                return
+            }
             if let plan=model.plan {
                 Source(plan.destination,"list.bullet").open(plan.title,details:plan.summary)
                 return
@@ -1112,6 +1247,18 @@ for event in [NSWorkspace.didMountNotification,NSWorkspace.didUnmountNotificatio
     }
 }
 NSWorkspace.shared.notificationCenter.addObserver(forName:NSWorkspace.didWakeNotification,object:nil,queue:.main){_ in position();showPanel()}
+NSWorkspace.shared.notificationCenter.addObserver(forName:NSWorkspace.didActivateApplicationNotification,object:nil,queue:.main){note in
+    guard let running=note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
+          let id=running.bundleIdentifier else {return}
+    model.finishVisit(id)
+}
+NSWorkspace.shared.notificationCenter.addObserver(forName:NSWorkspace.didLaunchApplicationNotification,object:nil,queue:.main){_ in
+    noticeSources=notificationSources()
+}
+if model.linked && !AXIsProcessTrusted() && !UserDefaults.standard.bool(forKey:"requestedNotificationAccess") {
+    UserDefaults.standard.set(true,forKey:"requestedNotificationAccess")
+    AXIsProcessTrustedWithOptions(["AXTrustedCheckOptionPrompt":true] as CFDictionary)
+}
 Timer.scheduledTimer(withTimeInterval:1,repeats:true){_ in model.refresh(); updateLinks() }
 let trackingTimer=Timer(timeInterval:0.025,repeats:true){_ in
     track()
