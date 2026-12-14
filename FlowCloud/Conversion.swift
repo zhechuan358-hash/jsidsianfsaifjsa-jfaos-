@@ -24,6 +24,7 @@ final class ConversionStore: ObservableObject {
     private var pumping=false
     private var runner: Task<[URL],Error>?
     private var cancellation: ConversionCancellation?
+    private var runningID: UUID?
     var busy: Bool {jobs.contains{$0.status.busy}}
     var pending: [ConversionJob] {jobs.filter{$0.status.busy}}
     func add(_ urls: [URL]) {
@@ -54,10 +55,11 @@ final class ConversionStore: ObservableObject {
         pumping=true
         Task { @MainActor [weak self] in
             guard let self else {return}
-            defer {self.pumping=false;self.runner=nil;self.cancellation=nil}
+            defer {self.pumping=false;self.runner=nil;self.cancellation=nil;self.runningID=nil}
             while let job=self.jobs.first(where:{$0.status == .queued}) {
                 let token=ConversionCancellation(),destination=self.directory,id=job.id
                 self.cancellation=token
+                self.runningID=id
                 self.set(id,.running)
                 let runner=Task.detached(priority:.utility) { [weak self] in
                     try await ConversionEngine.convert(job.source,to:job.target,directory:destination,cancellation:token) {
@@ -80,7 +82,7 @@ final class ConversionStore: ObservableObject {
                         self.jobs[i].status = .failed;self.jobs[i].error=error.localizedDescription
                     }
                 }
-                self.runner=nil;self.cancellation=nil
+                self.runner=nil;self.cancellation=nil;self.runningID=nil
             }
         }
     }
@@ -92,9 +94,13 @@ final class ConversionStore: ObservableObject {
         cancellation?.cancel();runner?.cancel()
     }
     func remove(_ id: UUID) {
-        guard let job=jobs.first(where:{$0.id==id}),!job.status.busy else {return}
+        if runningID==id {cancellation?.cancel();runner?.cancel()}
         jobs.removeAll{$0.id==id}
         if selected==id {selected=nil}
+    }
+    func clear() {
+        cancellation?.cancel();runner?.cancel()
+        jobs.removeAll();selected=nil;feedback=""
     }
     func select(_ id: UUID) {selected=id}
 }
@@ -134,7 +140,7 @@ struct ConversionView: View {
                         VStack(alignment:.leading,spacing:4) {
                             Text(job.source.lastPathComponent).font(.system(size:12,weight:.medium)).lineLimit(1).truncationMode(.middle)
                             Text(job.status.rawValue+(job.outputs.count>1 ? " · \(job.outputs.count) 页":""))
-                                .font(.system(size:10)).foregroundStyle(job.status == .failed ? Color.orange:job.status == .done ? Color.mint:.white.opacity(0.5))
+                                .font(.system(size:10)).foregroundStyle(job.status == .failed ? Color.orange:job.status == .done ? Color.cloudAccent:Color.primary.opacity(0.5))
                         }
                         Spacer(minLength:0)
                     }.contentShape(Rectangle())
@@ -148,22 +154,20 @@ struct ConversionView: View {
                         }
                     } label: {
                         HStack(spacing:4) {Text(job.target.label);Image(systemName:"chevron.down").font(.system(size:8,weight:.semibold))}
-                            .font(.system(size:10,weight:.semibold)).foregroundStyle(.mint).padding(.horizontal,10).padding(.vertical,6)
-                            .background(.mint.opacity(0.09),in:Capsule())
+                            .font(.system(size:10,weight:.semibold)).foregroundStyle(Color.cloudAccent).padding(.horizontal,10).padding(.vertical,6)
                     }.menuStyle(.borderlessButton).fixedSize().help("选择输出格式")
                 }
+                Button {store.remove(job.id)} label:{Image(systemName:"trash").font(.system(size:11)).foregroundStyle(.secondary)}.buttonStyle(QuietButton()).help("删除转换任务")
             }
-            if store.selected==job.id || job.status == .failed || !job.warning.isEmpty {
-                Text(job.error.isEmpty ? (job.warning.isEmpty ? job.note:job.warning):job.error).font(.system(size:10)).foregroundStyle(.white.opacity(0.55)).fixedSize(horizontal:false,vertical:true)
-                if !job.outputs.isEmpty {
-                    Button("查看输出") {NSWorkspace.shared.activateFileViewerSelecting(job.outputs)}.font(.system(size:11)).foregroundStyle(.mint).buttonStyle(.plain)
-                }
+            if store.selected==job.id || job.status == .failed {
+                Text(job.error.isEmpty ? (job.warning.isEmpty ? job.note:job.warning):job.error).font(.system(size:10)).foregroundStyle(Color.primary.opacity(0.55)).fixedSize(horizontal:false,vertical:true)
             }
-        }.padding(12).background(.white.opacity(store.selected==job.id ? 0.09:0.04),in:RoundedRectangle(cornerRadius:14,style:.continuous))
+            if !job.outputs.isEmpty {Button("查看输出") {NSWorkspace.shared.activateFileViewerSelecting(job.outputs)}.font(.system(size:11)).foregroundStyle(Color.cloudAccent).buttonStyle(QuietButton())}
+        }.padding(12).background(Color.primary.opacity(store.selected==job.id ? 0.09:0.04),in:RoundedRectangle(cornerRadius:14,style:.continuous))
             .contextMenu {
                 Button("查看原文件") {NSWorkspace.shared.activateFileViewerSelecting([job.source])}
                 if !job.outputs.isEmpty {Button("查看输出") {NSWorkspace.shared.activateFileViewerSelecting(job.outputs)}}
-                Button("移除任务") {store.remove(job.id)}.disabled(job.status.busy)
+                Button("删除任务") {store.remove(job.id)}
             }
     }
     var body: some View {
@@ -171,15 +175,15 @@ struct ConversionView: View {
             HStack {
                 Button(action:chooseFiles) {Label("加入文件",systemImage:"plus")}.buttonStyle(QuietButton())
                 Spacer()
+                if !store.jobs.isEmpty {Button("全部清除",action:store.clear).buttonStyle(QuietButton()).foregroundStyle(.secondary)}
                 if store.busy {Button("取消",action:store.cancel).buttonStyle(.plain)}
-                else {Button("开始转换",action:store.start).buttonStyle(.plain).foregroundStyle(.mint).disabled(!store.jobs.contains{$0.kind != nil && [.ready,.failed,.cancelled].contains($0.status)})}
+                else {Button("开始转换",action:store.start).buttonStyle(.plain).foregroundStyle(Color.cloudAccent).disabled(!store.jobs.contains{$0.kind != nil && [.ready,.failed,.cancelled].contains($0.status)})}
             }.font(.system(size:12,weight:.medium)).padding(.horizontal,4)
             if store.jobs.isEmpty {
                 VStack(spacing:10) {
-                    Image(systemName:"arrow.triangle.2.circlepath").font(.system(size:26,weight:.light)).foregroundStyle(.mint)
-                    Text(dropping ? "松手加入转换":"拖入文件，选择输出格式").font(.system(size:12))
-                    Text("PDF · Word · Excel · 图片 · 音视频").font(.system(size:10)).foregroundStyle(.white.opacity(0.5))
-                }.frame(maxWidth:.infinity).frame(height:126)
+                    Image(systemName:"arrow.triangle.2.circlepath").font(.system(size:26,weight:.light)).foregroundStyle(Color.cloudAccent)
+                    Text(dropping ? "松手加入转换":"拖入文件").font(.system(size:12))
+                }.frame(maxWidth:.infinity).frame(height:66)
             } else {
                 CompactScrollView(maximumHeight:210) {
                     VStack(spacing:8) {ForEach(store.jobs) {job in row(job)}}
@@ -188,11 +192,11 @@ struct ConversionView: View {
             HStack(spacing:6) {
                 Button(action:chooseDirectory) {Label(store.directory.lastPathComponent,systemImage:"folder")}.buttonStyle(.plain).lineLimit(1).disabled(store.busy)
                 Spacer()
-                Text("校验后输出").foregroundStyle(.white.opacity(0.35))
-            }.font(.system(size:10)).foregroundStyle(.white.opacity(0.5))
+            }.font(.system(size:10)).foregroundStyle(Color.primary.opacity(0.5))
             if !store.feedback.isEmpty {Text(store.feedback).font(.system(size:10)).foregroundStyle(.orange)}
-        }.padding(12).background(.mint.opacity(dropping ? 0.07:0),in:RoundedRectangle(cornerRadius:18))
-            .overlay {if dropping || store.jobs.isEmpty {RoundedRectangle(cornerRadius:18).strokeBorder(.mint.opacity(dropping ? 0.5:0.18),style:StrokeStyle(lineWidth:1,dash:[4,5])).allowsHitTesting(false)}}
+            Text("PDF ↔ Word / Excel · 图片 · 音视频").font(.system(size:10)).foregroundStyle(.secondary).frame(maxWidth:.infinity,alignment:.leading)
+        }.padding(.horizontal,4).background(Color.cloudAccent.opacity(dropping ? 0.07:0),in:RoundedRectangle(cornerRadius:14))
+            .overlay {if dropping {RoundedRectangle(cornerRadius:14).strokeBorder(Color.cloudAccent.opacity(0.5),lineWidth:1).allowsHitTesting(false)}}
             .onDrop(of:[UTType.fileURL.identifier],isTargeted:$dropping) {providers in
                 for provider in providers {
                     provider.loadDataRepresentation(forTypeIdentifier:UTType.fileURL.identifier) {data,_ in

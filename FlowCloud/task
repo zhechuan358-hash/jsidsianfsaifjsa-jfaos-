@@ -5,6 +5,14 @@ d=$(getconf DARWIN_USER_TEMP_DIR)
 [[ -n "$d" && -d "$d" ]] || exit 1
 umask 077
 target="${d%/}/local.flowcloud-task.txt"
+if [[ ${1:-} == --client ]]; then
+    client=${2:-}; report_id=${4:-}
+    [[ $client == trae || $client == codex || $client == chatgpt ]] || exit 2
+    [[ ${3:-} == --id && $report_id =~ ^[a-fA-F0-9]{8}-[a-fA-F0-9]{4}-[a-fA-F0-9]{4}-[a-fA-F0-9]{4}-[a-fA-F0-9]{12}$ ]] || exit 2
+    mkdir -p "${d%/}/local.flowcloud-tasks"
+    target="${d%/}/local.flowcloud-tasks/$client--$report_id.task"
+    shift 4
+fi
 # Only a known per-thread identifier is used. No conversation text is collected.
 link=""
 if [[ ${1:-} == --open ]]; then

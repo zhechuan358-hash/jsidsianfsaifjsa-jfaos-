@@ -218,6 +218,11 @@ enum FavoriteParser {
         items.removeAll { $0.id == id }
         if !save() { items = previous }
     }
+    func clear() {
+        tasks.values.forEach { $0.cancel() }; tasks.removeAll()
+        let previous=items;items.removeAll()
+        if !save() {items=previous}
+    }
     func refresh(_ id: UUID) {
         guard let index = items.firstIndex(where: { $0.id == id }), let url = items[index].url, tasks[id] == nil else { return }
         items[index].state = .fetching
@@ -276,11 +281,11 @@ struct FavoritesView: View {
                 Button(action: add) { Image(systemName: "plus").font(.system(size: 13, weight: .semibold)).frame(width: 26, height: 26) }
                     .buttonStyle(QuietButton(filled: true)).help("添加收藏").accessibilityLabel("添加收藏")
             }.padding(.leading, 12).padding(.trailing, 6).frame(height: 38)
-                .background(.white.opacity(0.07), in: RoundedRectangle(cornerRadius: 14))
+                .background(Color.primary.opacity(0.07), in: RoundedRectangle(cornerRadius: 14))
             if store.items.isEmpty {
                 VStack(spacing: 8) {
-                    Image(systemName: "bookmark").font(.system(size: 26, weight: .light)).foregroundStyle(.mint)
-                    Text("还没有收藏").font(.system(size:12)).foregroundStyle(.white.opacity(0.5))
+                    Image(systemName: "bookmark").font(.system(size: 26, weight: .light)).foregroundStyle(Color.cloudAccent)
+                    Text("还没有收藏").font(.system(size:12)).foregroundStyle(Color.primary.opacity(0.5))
                 }.frame(maxWidth:.infinity).frame(height:76)
             } else {
                 ScrollView {
@@ -292,6 +297,9 @@ struct FavoritesView: View {
                                     if let url = item.url {
                                         Button("打开原内容") { NSWorkspace.shared.open(url) }
                                         Button("重新抓取") { store.refresh(item.id) }.disabled(item.state == .fetching)
+                                    Button("转存图片到审美") {
+                                        aestheticStore.add(url: url, image: item.image, title: item.title, author: item.author)
+                                    }
                                     }
                                     Button("复制原内容") { copy(item.raw) }
                                     Button("移除收藏") { store.remove(item.id) }
@@ -301,7 +309,11 @@ struct FavoritesView: View {
                 }.frame(height: CGFloat(min(3, store.items.count)) * 78 - 6).scrollBounceBehavior(.basedOnSize).thinScrollBar()
             }
             if !store.feedback.isEmpty {
-                Text(store.feedback).font(.system(size:10)).foregroundStyle(.white.opacity(0.5)).frame(maxWidth:.infinity,alignment:.leading)
+                Text(store.feedback).font(.system(size:10)).foregroundStyle(Color.primary.opacity(0.5)).frame(maxWidth:.infinity,alignment:.leading)
+            }
+            if !store.items.isEmpty {
+                HStack {Text("\(store.items.count) 项");Spacer();Button("全部清除",action:store.clear).buttonStyle(QuietButton())}
+                    .font(.system(size:10)).foregroundStyle(.secondary)
             }
         }
         .onAppear { requestKeyboard(); editing = true; interacting = true }
@@ -318,29 +330,29 @@ struct FavoritesView: View {
     private func card(_ item: Favorite) -> some View {
         HStack(spacing: 10) {
             ZStack {
-                RoundedRectangle(cornerRadius: 10).fill(.white.opacity(0.07))
+                RoundedRectangle(cornerRadius: 10).fill(Color.primary.opacity(0.07))
                 if let image = item.image {
                     AsyncImage(url: image) { phase in
                         if let image = phase.image { image.resizable().scaledToFill() }
-                        else { Image(systemName: "link").foregroundStyle(.mint) }
+                        else { Image(systemName: "link").foregroundStyle(Color.cloudAccent) }
                     }
-                } else { Image(systemName: item.url == nil ? "text.alignleft" : (item.source == "小红书" ? "bookmark.fill" : "link")).foregroundStyle(.mint) }
+                } else { Image(systemName: item.url == nil ? "text.alignleft" : (item.source == "小红书" ? "bookmark.fill" : "link")).foregroundStyle(Color.cloudAccent) }
             }.frame(width: 46, height: 46).clipShape(RoundedRectangle(cornerRadius: 10))
             VStack(alignment: .leading, spacing: 4) {
                 Text(item.title).font(.system(size: 12, weight: .semibold)).lineLimit(1)
                 Text(item.state == .fetching ? "正在抓取内容…" : (!item.message.isEmpty ? item.message : (!item.summary.isEmpty ? item.summary : item.raw)))
-                    .font(.system(size: 10)).foregroundStyle(.white.opacity(0.55)).lineLimit(1)
+                    .font(.system(size: 10)).foregroundStyle(Color.primary.opacity(0.55)).lineLimit(1)
                 HStack(spacing: 5) {
                     Text(item.source)
                     if !item.author.isEmpty { Text("· " + item.author).lineLimit(1) }
                     Spacer(minLength: 0)
                     if item.state == .fetching { ProgressView().controlSize(.mini).scaleEffect(0.7) }
-                    else { Image(systemName: item.state == .unavailable ? "arrow.clockwise" : "bookmark.fill").foregroundStyle(.mint.opacity(0.8)) }
-                }.font(.system(size: 9)).foregroundStyle(.white.opacity(0.4))
+                    else { Image(systemName: item.state == .unavailable ? "arrow.clockwise" : "bookmark.fill").foregroundStyle(Color.cloudAccent.opacity(0.8)) }
+                }.font(.system(size: 9)).foregroundStyle(Color.primary.opacity(0.4))
             }
             Spacer(minLength: 0)
         }.padding(.horizontal, 10).frame(height: 72).frame(maxWidth: .infinity, alignment: .leading)
-            .background(.white.opacity(0.055), in: RoundedRectangle(cornerRadius: 15))
+            .background(Color.primary.opacity(0.055), in: RoundedRectangle(cornerRadius: 15))
             .contentShape(RoundedRectangle(cornerRadius: 15))
     }
     @ViewBuilder private func detail(_ id: UUID) -> some View {

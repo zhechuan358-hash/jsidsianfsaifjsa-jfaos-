@@ -72,14 +72,14 @@ struct DeviceBadge: View {
             if let url = URL(string: "x-apple.systempreferences:com.apple.BluetoothSettings") { NSWorkspace.shared.open(url) }
         } label: {
             HStack(spacing: 7) {
-                Image(systemName: device.symbol).font(.system(size: 17)).foregroundStyle(.mint).frame(width:28)
+                Image(systemName: device.symbol).font(.system(size: 17)).foregroundStyle(Color.cloudAccent).frame(width:28)
                     .symbolEffect(.bounce, value: arrived && !reduce)
                 Text(device.name).font(.system(size: 12, weight: .medium)).lineLimit(1)
                 Spacer(minLength:8)
-                Circle().fill(.mint).frame(width:4,height:4)
-                Text("已连接").font(.system(size: 11)).foregroundStyle(.white.opacity(0.5))
+                Circle().fill(Color.cloudAccent).frame(width:4,height:4)
+                Text("已连接").font(.system(size: 11)).foregroundStyle(Color.primary.opacity(0.5))
             }.padding(.horizontal, 10).frame(height: 42).frame(maxWidth:.infinity,alignment:.leading)
-                .background(.white.opacity(0.045), in: RoundedRectangle(cornerRadius: 12))
+                .background(Color.primary.opacity(0.045), in: RoundedRectangle(cornerRadius: 12))
                 .contentShape(RoundedRectangle(cornerRadius: 12))
         }.buttonStyle(.plain)
             .scaleEffect(reduce || arrived ? 1 : 0.82, anchor: .bottom)

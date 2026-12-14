@@ -90,7 +90,7 @@ struct DeviceConnectionView: View {
                 Group {
                     if earbuds { caseView(motion) }
                     else {
-                        Image(systemName: event.device.symbol).font(.system(size: 54, weight: .light)).foregroundStyle(.white)
+                        Image(systemName: event.device.symbol).font(.system(size: 54, weight: .light)).foregroundStyle(.primary)
                             .rotation3DEffect(.degrees(60 * (1 - motion.arrival)), axis: (x: 0, y: 1, z: 0))
                             .scaleEffect(0.7 + 0.3 * motion.arrival).offset(y: 10 * (1 - motion.arrival))
                     }
@@ -100,7 +100,7 @@ struct DeviceConnectionView: View {
                     HStack(spacing: 5) {
                         Circle().fill(event.connected ? Color.mint : .gray).frame(width: 4, height: 4)
                         Text(event.preview ? "动效预览" : (event.connected ? "已连接" : "已断开"))
-                    }.font(.system(size: 11)).foregroundStyle(.white.opacity(0.55))
+                    }.font(.system(size: 11)).foregroundStyle(Color.primary.opacity(0.55))
                 }.opacity(motion.status).offset(y: 5 * (1 - motion.status))
             }.padding(.horizontal, 20).padding(.top, 26).padding(.bottom, 17)
                 .frame(maxWidth: .infinity).frame(height: DevicePresentation.height)

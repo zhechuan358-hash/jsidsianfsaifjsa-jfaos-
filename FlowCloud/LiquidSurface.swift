@@ -23,10 +23,11 @@ struct JoinedSurface: Shape {
 
 struct LiquidSurface: ViewModifier {
     var neckWidth: CGFloat
+    @Environment(\.colorScheme) private var scheme
     func body(content: Content) -> some View {
         let shape=RoundedRectangle(cornerRadius:25,style:.continuous)
         content
-            .background(shape.fill(.black))
+            .background(shape.fill(scheme == .dark ? Color.black : Color(white: 0.97)))
             .clipShape(shape)
             .shadow(color: .black.opacity(0.24), radius: 14, y: 6)
     }

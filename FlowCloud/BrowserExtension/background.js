@@ -2,6 +2,7 @@ const host = "local.flowcloud.favorites";
 const web = (url) => { try { const u = new URL(url); return /^https?:$/.test(u.protocol) && !u.username && !u.password; } catch { return false; } };
 async function save(capture) {
   if (!capture || !web(capture.url)) return { ok: false, error: "仅支持网页链接" };
+  if (capture.kind === 'image' && !web(capture.image)) return { ok: false, error: '页面未提供图片，请右键图片收藏到审美' };
   try {
     return await chrome.runtime.sendNativeMessage(host, capture);
   } catch {
@@ -30,8 +31,21 @@ chrome.bookmarks.onCreated.addListener(async (_, bookmark) => {
   if (tabs[0]?.url === bookmark.url) await badge(tabs[0].id, result);
 });
 chrome.runtime.onMessage.addListener((message, sender, reply) => {
-  if (message?.type !== "site-favorite" || !sender.tab || !sender.url?.startsWith("https://www.xiaohongshu.com/")) return;
+  if (!sender.tab || !web(sender.url)) return;
+  const site = new URL(sender.url);
+  const imageSite = (site.hostname === 'pinterest.com' || site.hostname.endsWith('.pinterest.com') || site.hostname === 'huaban.com' || site.hostname === 'www.huaban.com');
+  if (message?.type === 'image-favorite') {
+    if (!imageSite || message.capture?.kind !== 'image' || !web(message.capture.image)) return;
+  } else if (message?.type !== 'site-favorite' || site.hostname !== 'www.xiaohongshu.com') return;
   if (message.capture?.url !== sender.url) { reply({ ok: false, error: "页面已切换，请重试" }); return; }
   save(message.capture).then(reply);
   return true;
+});
+chrome.runtime.onInstalled?.addListener(() => {
+  chrome.contextMenus.create({ id: 'flowcloud-image', title: '收藏图片到流体云审美', contexts: ['image'] });
+});
+chrome.contextMenus?.onClicked.addListener(async (info, tab) => {
+  if (info.menuItemId !== 'flowcloud-image' || !web(info.srcUrl) || !web(info.pageUrl)) return;
+  const capture = { id: crypto.randomUUID(), url: info.pageUrl, title: (tab?.title ?? '图片').slice(0, 240), summary: '', author: '', kind: 'image', image: info.srcUrl };
+  await badge(tab?.id, await save(capture));
 });

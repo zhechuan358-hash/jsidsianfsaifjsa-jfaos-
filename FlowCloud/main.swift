@@ -168,7 +168,18 @@ struct NotificationVisit {
     let expires=Date().addingTimeInterval(5)
 }
 
-enum PanelSection { case notifications, shelf, favorites, conversion }
+struct ClientTask: Identifiable, Equatable {
+    let id: String
+    let name: String
+    let signal: ClientSignal
+}
+struct ReportedTask: Identifiable, Equatable {
+    let id: String
+    let client: String
+    let plan: StagePlan
+    let file: URL
+}
+enum PanelSection { case notifications, shelf, favorites, aesthetics, conversion }
 final class Monitor: ObservableObject {
     @Published var expanded = false
     @Published var section: PanelSection = .notifications
@@ -213,6 +224,8 @@ final class Monitor: ObservableObject {
         notificationFocus=nil
         banner=false
     }
+    func removeNotification(_ id: UUID) {messages.removeAll{$0.id==id};if messages.isEmpty {banner=false}}
+    func clearNotifications() {messages.removeAll();notificationFocus=nil;banner=false;pendingVisit=nil;transient=nil}
     var pendingVisit:NotificationVisit?
     func beginVisit(_ bundleIdentifier:String)->NotificationVisit {
         let visit=NotificationVisit(bundleIdentifier:bundleIdentifier,entries:Set(messages.filter{$0.notificationKey?.bundleIdentifier==bundleIdentifier}.map(\.id)))
@@ -229,6 +242,14 @@ final class Monitor: ObservableObject {
         fold()
     }
     @Published var signal:ClientSignal = .checking
+    @Published var clients=[ClientTask]()
+    @Published var reportedTasks=[ReportedTask]()
+    @Published var noticeHealth="正在检查通知连接"
+    @Published var hiddenClients=Set<String>()
+    func removeReportedTask(_ task: ReportedTask) {
+        do {try FileManager.default.removeItem(at:task.file);reportedTasks.removeAll{$0.id==task.id}}
+        catch {noticeHealth="任务移除失败，请重试"}
+    }
     @Published var trusted=AXIsProcessTrusted()
     @Published var plan:StagePlan?
     var chat:Bool { linked && trusted && signal == .active }
@@ -278,7 +299,7 @@ final class Monitor: ObservableObject {
         didSet { if !banner && transient != nil { transient=nil } }
     }
     var surfaceHeight:CGFloat = 132
-    var hasActivity:Bool { plan != nil || chat || fraction != nil }
+    var hasActivity:Bool { plan != nil || chat || fraction != nil || !reportedTasks.isEmpty }
     var triggerWidth:CGFloat { gap+100 }
     var neckWidth:CGFloat {triggerWidth-12-2*min(13,bar/2)}
     var previewWidth:CGFloat {min(contentWidth,triggerWidth)}
@@ -419,8 +440,14 @@ let favoriteStore = MainActor.assumeIsolated {
     }
     return store
 }
+MainActor.assumeIsolated {aestheticStore.onAdd={model.receivedContent(.aesthetics)}}
 let browserInbox = BrowserInbox { capture in
     MainActor.assumeIsolated {
+        if capture.kind == "image",let source=FavoriteParser.webURL(capture.url),let image=capture.image.flatMap(FavoriteParser.webURL) {
+            let saved=aestheticStore.add(url:source,image:image,title:capture.title,author:capture.author) != nil
+            if saved {model.receivedContent(.aesthetics)}
+            return BrowserReply(ok:saved,error:saved ? "":aestheticStore.feedback)
+        }
         let saved = favoriteStore.add(capture) != nil
         return BrowserReply(ok: saved, error: saved ? "" : favoriteStore.feedback)
     }
@@ -439,7 +466,7 @@ final class Trigger:NSButton {
         guard !hidden, !model.busy, !dialogActive,
               sender.draggingPasteboard.canReadObject(forClasses:[NSURL.self,NSString.self],options:nil) else {return []}
         let files=sender.draggingPasteboard.canReadObject(forClasses:[NSURL.self],options:[.urlReadingFileURLsOnly:true])
-        if model.section != .conversion || !files {model.section=files ? .shelf:.favorites}
+        if !((model.section == .conversion && files) || (model.section == .aesthetics && !files)) {model.section=files ? .shelf:.favorites}
         model.dragTarget=true
         interaction.open(now:ProcessInfo.processInfo.systemUptime,allowance:3)
         expand(true)
@@ -456,6 +483,7 @@ final class Trigger:NSButton {
             return model.stash(urls)
         }
         if let text=sender.draggingPasteboard.string(forType:.string) ?? sender.draggingPasteboard.string(forType:.URL) {
+            if model.section == .aesthetics {aestheticStore.add(text);return true}
             return favoriteStore.add(text) != nil
         }
         return false
@@ -789,11 +817,10 @@ struct JumpRow<Content:View>:View {
                 SourceIcon(source:source,size:iconSize).frame(width:PanelGrid.slot)
                 content().frame(maxWidth:.infinity,alignment:.leading)
                 Image(systemName:source.destination == .detail ? "chevron.right":"arrow.up.right")
-                    .font(.system(size:10,weight:.semibold)).foregroundStyle(.white.opacity(hovering ? 0.98:0.5))
+                    .font(.system(size:10,weight:.semibold)).foregroundStyle(Color.primary.opacity(hovering ? 0.98:0.5))
             }.padding(.vertical,3).frame(minHeight:30)
-                .background(RoundedRectangle(cornerRadius:11).fill(.white.opacity(hovering ? 0.09:0)).padding(.horizontal,-5))
                 .contentShape(Rectangle())
-        }.buttonStyle(.plain).help(snapshot != nil ? "预览截图":source.destination.label)
+        }.buttonStyle(QuietButton()).help(snapshot != nil ? "预览截图":source.destination.label)
         .accessibilityHint(snapshot != nil ? "预览截图":source.destination.label)
         .onHover{hovering=$0}
     }
@@ -808,7 +835,8 @@ func notificationSources()->[NotificationSource] {
     let known:[String:Set<String>]=[
         "com.tencent.xinWeChat":["微信","wechat","weixin"],
         "com.electron.lark":["飞书","feishu","lark"],
-        "com.openai.chat":["chatgpt"],"com.openai.codex":["codex"]
+        "com.openai.chat":["chatgpt"],"com.openai.codex":["codex"],
+        "com.bytedance.trae":["trae"],"cn.trae.app":["trae","trae cn"],"com.electron.larkInternational":["lark","飞书"]
     ]
     let ws=NSWorkspace.shared
     var urls=known.keys.compactMap{ws.urlForApplication(withBundleIdentifier:$0)}
@@ -921,12 +949,14 @@ func taskSignal(_ pid:pid_t)->ClientSignal {
     return seenButton ? .idle:.limited
 }
 
-var reading=false, misses=0, generation=0
+var reading=false, generation=0
+var clientMisses=[String:Int]()
 var noticeStream=NotificationStream()
 var noticeSources=notificationSources()
 var checkingBanner=false
 let noticeStatus=NSMenuItem(title:"正在检查通知",action:nil,keyEquivalent:"")
 func reportNotice(_ state:String) {
+    if model.noticeHealth != state {model.noticeHealth=state}
     if noticeStatus.title != state {
         noticeStatus.title=state
         UserDefaults.standard.set(state,forKey:"noticeHealth")
@@ -959,28 +989,34 @@ func updateLinks(){
     if model.trusted != authorized {model.trusted=authorized;generation+=1}
     guard model.linked,authorized else {
         if model.signal != .checking {model.signal = .checking}
-        noticeStream=NotificationStream();misses=0
+        if !model.clients.isEmpty {model.clients=[]}
+        noticeStream=NotificationStream();clientMisses.removeAll()
         return
     }
     guard !reading else {return}
     reading=true
     let cycle=generation
-    let clients=["com.openai.codex","com.openai.chat"].flatMap {
-        NSRunningApplication.runningApplications(withBundleIdentifier:$0).filter{!$0.isTerminated}.map(\.processIdentifier)
-    }
+    let clients=NSWorkspace.shared.runningApplications.filter {
+        !$0.isTerminated && (["com.openai.codex","com.openai.chat","com.bytedance.trae","cn.trae.app"].contains($0.bundleIdentifier ?? "") || ($0.activationPolicy == .regular && $0.localizedName?.lowercased().hasPrefix("trae")==true))
+    }.map {($0.bundleIdentifier ?? String($0.processIdentifier),$0.localizedName ?? "客户端",$0.processIdentifier)}
     DispatchQueue.global(qos:.utility).async {
-        let signals=clients.map{taskSignal($0)}
+        let states=clients.map{ClientTask(id:$0.0,name:$0.1,signal:taskSignal($0.2))}
+        let signals=states.map(\.signal)
         let result:ClientSignal=signals.contains(.active) ? .active : (signals.contains(.idle) ? .idle : (signals.isEmpty ? .missing:.limited))
         DispatchQueue.main.async {
             reading=false
             guard model.linked,AXIsProcessTrusted(),cycle==generation else {return}
-            if model.chat && result != .active {
-                misses+=1
-                if misses<3 {return}
-                if result == .idle {model.alert("ChatGPT · 已不再显示生成状态",.chat)}
+            clientMisses=clientMisses.filter{key,_ in states.contains{$0.id==key}}
+            let stable=states.map {state -> ClientTask in
+                if state.signal == .active {clientMisses[state.id]=0;return state}
+                let count=(clientMisses[state.id] ?? 0)+1;clientMisses[state.id]=count
+                if count<3,let prior=model.clients.first(where:{$0.id==state.id && $0.signal == .active}) {return prior}
+                return state
             }
-            misses=0
-            if model.signal != result {model.signal=result}
+            if model.clients != stable {model.clients=stable}
+            model.hiddenClients.formIntersection(Set(stable.filter{$0.signal == .active}.map(\.id)))
+            let signal=stable.contains{$0.signal == .active} ? ClientSignal.active:result
+            if model.signal != signal {model.signal=signal}
         }
     }
 }
@@ -1011,6 +1047,10 @@ struct Wing:View {
                 else if let plan=m.plan {
                     ActivityGlyph(size:20)
                         .overlay(Circle().trim(from:0,to:CGFloat(plan.current)/CGFloat(plan.steps.count))
+                        .stroke(.mint,style:StrokeStyle(lineWidth:1.6,lineCap:.round)).rotationEffect(.degrees(-90)).padding(-2))
+                } else if let report=m.reportedTasks.first {
+                    ActivityGlyph(size:20)
+                        .overlay(Circle().trim(from:0,to:CGFloat(report.plan.current)/CGFloat(report.plan.steps.count))
                         .stroke(.mint,style:StrokeStyle(lineWidth:1.6,lineCap:.round)).rotationEffect(.degrees(-90)).padding(-2))
                 } else if m.chat {ActivityGlyph(size:21)}
                 else if m.fraction != nil && (!m.task.isEmpty || m.paused == nil) {ActivityGlyph(size:20)}
@@ -1043,9 +1083,7 @@ struct QuietButton:ButtonStyle {
     @Environment(\.accessibilityReduceMotion) var reduce
     var filled:Bool=false
     func makeBody(configuration:Configuration)->some View {
-        configuration.label.background(.white.opacity(configuration.isPressed ? 0.20 : (filled ? 0.105:0)),in:Capsule())
-            .scaleEffect(configuration.isPressed && !reduce ? 0.96:1)
-            .animation(reduce ? nil:.smooth(duration:0.14),value:configuration.isPressed)
+        configuration.label.modifier(TextAction(pressed:configuration.isPressed))
     }
 }
 // Reveal the card from its bottom edge while its top remains behind the cutout.
@@ -1073,13 +1111,16 @@ struct Cloud:View {
     @ObservedObject var m:Monitor
     @ObservedObject private var converter = conversionStore
     @ObservedObject private var favorites = favoriteStore
+    @ObservedObject private var aesthetics = aestheticStore
     @ObservedObject private var devices = deviceWatcher
     @ObservedObject private var connections = devicePresentation
     @State private var resizeStart: CGFloat?
+    @AppStorage("lightAppearance") private var lightAppearance=false
     @Environment(\.accessibilityReduceMotion) var reduce
     @State private var expandedHeight:CGFloat=132
     var motion:Animation {reduce ? .easeOut(duration:0.14):.spring(response:0.52,dampingFraction:0.64,blendDuration:0.08)}
     func row(_ e:Entry) -> some View {
+        HStack(spacing:8) {
         JumpRow(source:e.source,title:e.text,details:e.details,snapshot:e.snapshot,notificationApp:e.notificationKey?.bundleIdentifier) {
             VStack(alignment:.leading,spacing:4) {
                 Text(e.text).font(.system(size:14,weight:.medium)).lineLimit(1).truncationMode(.middle)
@@ -1089,15 +1130,17 @@ struct Cloud:View {
                 }.font(.system(size:11)).foregroundStyle(.secondary)
             }
         }
+        Button {m.removeNotification(e.id)} label:{Image(systemName:"trash").font(.system(size:11)).foregroundStyle(.secondary)}.buttonStyle(QuietButton()).help("删除通知")
+        }
     }
     var heading:some View {
         HStack(spacing:8) {
             Image(systemName:m.section == .favorites ? "bookmark" : (m.shelf ? "tray" : (m.visibleMessages.isEmpty ? (m.hasActivity ? "list.bullet":"bell"):"bell.fill")))
-                .font(.system(size:14,weight:.medium)).foregroundStyle(m.visibleMessages.isEmpty ? .white.opacity(0.72):Color.mint).frame(width:PanelGrid.slot)
+                .font(.system(size:14,weight:.medium)).foregroundStyle(m.visibleMessages.isEmpty ? Color.primary.opacity(0.72):Color.cloudAccent).frame(width:PanelGrid.slot)
             Text(m.section == .favorites ? "我的收藏" : (m.shelf ? "文件暂存" : (m.visibleMessages.isEmpty ? (m.hasActivity ? "任务进度":"暂无新通知"):(m.visibleMessages.first?.source.name ?? "通知")))).font(.system(size:14,weight:.semibold))
             if m.section == .notifications && !m.visibleMessages.isEmpty {
                 Text(String(m.visibleMessages.count)).font(.caption).foregroundStyle(.secondary)
-                Button("清空"){m.clearVisibleNotifications()}.buttonStyle(.plain).font(.caption).foregroundStyle(.secondary)
+                Button("全部清除"){m.clearNotifications()}.buttonStyle(QuietButton()).font(.caption).foregroundStyle(.secondary)
                 if let next=m.messages.first(where:{$0.source.group != m.visibleMessages.first?.source.group}) {
                     Button("下一应用"){m.notificationFocus=next.source.group}.buttonStyle(.plain).font(.caption).foregroundStyle(.secondary)
                 }
@@ -1108,6 +1151,7 @@ struct Cloud:View {
     var activity:some View {
         VStack(spacing:10) {
             if let plan=m.plan {
+                HStack {
                 JumpRow(source:Source(plan.destination,"list.bullet"),title:plan.title,details:plan.summary,iconSize:24) {
                     HStack(spacing:8) {
                         Text(plan.title).lineLimit(1).truncationMode(.middle)
@@ -1116,15 +1160,28 @@ struct Cloud:View {
                         taskTag(plan.countLabel)
                     }
                 }.frame(minHeight:38)
+                Button {try? FileManager.default.removeItem(at:m.planFile);m.plan=nil;m.lastSnapshot=nil} label:{Image(systemName:"trash")}.buttonStyle(QuietButton()).foregroundStyle(.secondary).help("删除任务")
+                }
             }
-            if m.chat && m.plan?.destination.link?.scheme != "codex" && (m.task.isEmpty || m.jobSource.destination.link?.scheme != "codex") {
-                JumpRow(source:.chat,title:"ChatGPT",iconSize:26) {
+            ForEach(m.reportedTasks) {task in
+                HStack {
+                    JumpRow(source:Source(task.plan.destination,"list.bullet"),title:task.client+" · "+task.plan.title,details:task.plan.summary,iconSize:24) {
+                        HStack {Text(task.plan.title).lineLimit(1);Spacer();taskTag(task.plan.countLabel)}
+                    }
+                    Button {m.removeReportedTask(task)} label:{Image(systemName:"trash")}.buttonStyle(QuietButton()).foregroundStyle(.secondary)
+                }
+            }
+            ForEach(m.clients.filter{client in client.signal == .active && !m.hiddenClients.contains(client.id) && !m.reportedTasks.contains(where:{task in task.client.lowercased()==client.name.lowercased() || (task.client=="TRAE" && client.name.lowercased().hasPrefix("trae"))})}) {client in
+                HStack {
+                JumpRow(source:Source(.application(client.id)),title:client.name,iconSize:26) {
                     HStack(spacing:6) {
-                        Text("ChatGPT")
+                        Text(client.name)
                         Spacer(minLength:4)
                         ActivityGlyph(size:16,active:m.expanded)
-                        taskTag("生成中")
+                        taskTag("处理中")
                     }
+                }
+                Button {m.hiddenClients.insert(client.id)} label:{Image(systemName:"trash")}.buttonStyle(QuietButton()).foregroundStyle(.secondary)
                 }
             }
             if m.fraction != nil {
@@ -1155,16 +1212,15 @@ struct Cloud:View {
     }
     func taskTag(_ text:String)->some View {
         Text(text).font(.system(size:10,weight:.medium)).monospacedDigit().lineLimit(1)
-            .foregroundStyle(.mint).padding(.horizontal,9).padding(.vertical,5)
-            .background(.mint.opacity(0.1),in:Capsule())
+            .foregroundStyle(Color.cloudAccent)
     }
     var footer:some View {
-        HStack(spacing:12) {
-            Button {capture(false)} label:{HStack(spacing:6){Image(systemName:"viewfinder").frame(width:PanelGrid.slot);Text("截图")}}.help("选区截图 · ⌥⌘S")
-            Button {capture(true)} label:{HStack(spacing:6){Image(systemName:"record.circle").frame(width:PanelGrid.slot);Text("录屏")}}.help("选区录屏 · ⌥⌘R")
+        HStack(spacing:m.contentWidth<400 ? 4:10) {
+            Button {capture(false)} label:{HStack(spacing:6){Image(systemName:"viewfinder").frame(width:m.contentWidth<400 ? 18:PanelGrid.slot);Text("截图")}}.help("选区截图 · ⌥⌘S")
+            Button {capture(true)} label:{HStack(spacing:6){Image(systemName:"record.circle").frame(width:m.contentWidth<400 ? 18:PanelGrid.slot);Text("录屏")}}.help("选区录屏 · ⌥⌘R")
             Button(action:m.toggle) {
                 HStack(spacing:5) {
-                    Image(systemName:m.deadline != nil ? "pause.fill":(m.paused != nil ? "play.fill":"timer")).frame(width:PanelGrid.slot)
+                    Image(systemName:m.deadline != nil ? "pause.fill":(m.paused != nil ? "play.fill":"timer")).frame(width:m.contentWidth<400 ? 18:PanelGrid.slot)
                     Text(m.deadline != nil || m.paused != nil ? m.focusDetail : "专注").monospacedDigit()
                 }
                     .frame(height:26).contentShape(Rectangle())
@@ -1173,9 +1229,12 @@ struct Cloud:View {
                 Button {m.deadline=nil;m.paused=nil;m.refresh()} label:{Image(systemName:"stop.fill")}.help("结束专注")
             }
             Spacer()
+            Button {withAnimation(reduce ? nil:.spring(response:0.38,dampingFraction:0.6)) {lightAppearance.toggle()}} label: {
+                Image(systemName:lightAppearance ? "sun.max":"moon").contentTransition(.symbolEffect(.replace)).frame(width:24,height:28)
+            }.help(lightAppearance ? "切换暗色":"切换亮色").accessibilityLabel("切换亮暗模式")
             Button {actions.bridge()} label:{Image(systemName:"link").frame(width:24,height:28)}.help(m.connectionLabel+" · 管理通知连接").accessibilityLabel("管理通知连接")
             Button {NSApp.terminate(nil)} label:{Image(systemName:"power").frame(width:24,height:28)}.help("退出流体云").accessibilityLabel("退出流体云")
-        }.font(.system(size:12,weight:.medium)).foregroundStyle(.white.opacity(0.60)).buttonStyle(QuietButton()).padding(.horizontal,6).frame(height:34)
+        }.font(.system(size:12,weight:.medium)).foregroundStyle(Color.primary.opacity(0.60)).buttonStyle(QuietButton()).padding(.horizontal,6).frame(height:34)
     }
     var sections:some View {
         FluidTabs(selection:$m.section).frame(maxWidth:.infinity)
@@ -1185,7 +1244,7 @@ struct Cloud:View {
             if m.files.isEmpty {
                 VStack(spacing:7) {
                     Image(systemName:m.dragTarget ? "tray.and.arrow.down.fill":"tray.and.arrow.down")
-                        .font(.system(size:26,weight:.light)).foregroundStyle(.mint)
+                        .font(.system(size:26,weight:.light)).foregroundStyle(Color.cloudAccent)
                         .symbolEffect(.bounce,value:m.dragTarget && !reduce)
                     Text(m.dragTarget ? "松手暂存":"拖入文件")
                         .font(.system(size:13,weight:.medium))
@@ -1199,11 +1258,11 @@ struct Cloud:View {
                                     Image(nsImage:NSWorkspace.shared.icon(forFile:url.path)).resizable().frame(width:26,height:26)
                                     VStack(alignment:.leading,spacing:3) {
                                         Text(url.lastPathComponent).font(.system(size:11,weight:.medium)).lineLimit(1).truncationMode(.middle)
-                                        Text("拖出使用").font(.system(size:10)).foregroundStyle(.white.opacity(0.48))
+                                        Text("拖出使用").font(.system(size:10)).foregroundStyle(Color.primary.opacity(0.48))
                                     }
                                     Spacer(minLength:0)
                                 }.padding(.horizontal,9).frame(height:50).frame(maxWidth:.infinity,alignment:.leading)
-                                    .background(.white.opacity(0.07),in:RoundedRectangle(cornerRadius:12,style:.continuous))
+                                    .background(Color.primary.opacity(0.07),in:RoundedRectangle(cornerRadius:12,style:.continuous))
                                     .contentShape(RoundedRectangle(cornerRadius:12))
                             }.buttonStyle(QuietButton())
                                 .onDrag {
@@ -1228,23 +1287,28 @@ struct Cloud:View {
                     Text("\(m.files.count) 项").monospacedDigit()
                     Spacer()
                     Button("清空"){m.files.removeAll();m.fileFeedback=""}.buttonStyle(.plain).help("只移除暂存引用，保留原文件")
-                }.font(.system(size:10)).foregroundStyle(.white.opacity(0.48))
+                }.font(.system(size:10)).foregroundStyle(Color.primary.opacity(0.48))
             }
             if !m.fileFeedback.isEmpty && !m.fileFeedback.hasPrefix("已暂存") {
-                Text(m.fileFeedback).font(.system(size:10)).foregroundStyle(.white.opacity(0.6)).frame(maxWidth:.infinity,alignment:.leading)
+                Text(m.fileFeedback).font(.system(size:10)).foregroundStyle(Color.primary.opacity(0.6)).frame(maxWidth:.infinity,alignment:.leading)
             }
         }.padding(12)
-            .background(RoundedRectangle(cornerRadius:18,style:.continuous).fill(.mint.opacity(m.dragTarget ? 0.12 : 0.035)))
+            .background(RoundedRectangle(cornerRadius:18,style:.continuous).fill(Color.cloudAccent.opacity(m.dragTarget ? 0.12 : 0.035)))
             .overlay {
                 if m.files.isEmpty || m.dragTarget {
-                    RoundedRectangle(cornerRadius:18,style:.continuous).strokeBorder(.mint.opacity(m.dragTarget ? 0.6:0.22),style:StrokeStyle(lineWidth:1,dash:[4,5])).allowsHitTesting(false)
+                    RoundedRectangle(cornerRadius:18,style:.continuous).strokeBorder(Color.cloudAccent.opacity(m.dragTarget ? 0.6:0.22),style:StrokeStyle(lineWidth:1,dash:[4,5])).allowsHitTesting(false)
                 }
             }
             .animation(motion,value:m.dragTarget)
     }
     var notificationContent:some View {
         VStack(spacing:14) {
-                if m.hasActivity { activity }
+                HStack {
+                    Button {actions.bridge()} label:{Text(m.noticeHealth.replacingOccurrences(of:"第三方通知 · ",with:""))}.buttonStyle(QuietButton())
+                    Spacer(minLength:4)
+                    if !m.messages.isEmpty {Text("\(m.messages.count) 条").monospacedDigit()}
+                }.font(.system(size:10)).foregroundStyle(.secondary).padding(.horizontal,6)
+                if m.hasActivity || m.clients.contains(where:{$0.signal == .active}) { activity }
                 if !converter.pending.isEmpty {
                     VStack(spacing:10) {
                         ForEach(converter.pending) {job in
@@ -1253,11 +1317,11 @@ struct Cloud:View {
                                 m.section = .conversion
                             } label: {
                                 HStack(spacing:8) {
-                                    Image(systemName:"arrow.triangle.2.circlepath").foregroundStyle(.mint).frame(width:PanelGrid.slot)
+                                    Image(systemName:"arrow.triangle.2.circlepath").foregroundStyle(Color.cloudAccent).frame(width:PanelGrid.slot)
                                     Text(job.source.lastPathComponent).lineLimit(1).truncationMode(.middle)
                                     Spacer(minLength:4)
                                     taskTag(job.status.rawValue+" · "+job.target.label)
-                                    Image(systemName:"chevron.right").font(.system(size:10,weight:.semibold)).foregroundStyle(.white.opacity(0.5))
+                                    Image(systemName:"chevron.right").font(.system(size:10,weight:.semibold)).foregroundStyle(Color.primary.opacity(0.5))
                                 }.frame(minHeight:38).contentShape(Rectangle())
                             }.buttonStyle(QuietButton())
                         }
@@ -1271,24 +1335,35 @@ struct Cloud:View {
                     }.frame(maxWidth:.infinity,alignment:.leading)
                 }
                 if !m.visibleMessages.isEmpty {
+                    if Set(m.messages.map{$0.source.group}).count>1 {
+                        ScrollView(.horizontal) {
+                            HStack(spacing:16) {
+                                ForEach(Array(Set(m.messages.map{$0.source.group})).sorted(),id:\.self) {id in
+                                    let entry=m.messages.first{$0.source.group==id}
+                                    Button {m.notificationFocus=id} label:{Text((entry?.source.name ?? "通知")+" \(m.messages.filter{$0.source.group==id}.count)").foregroundStyle(m.visibleMessages.first?.source.group==id ? Color.cloudAccent:Color.secondary)}.buttonStyle(QuietButton())
+                                }
+                            }.font(.system(size:11))
+                        }.scrollIndicators(.hidden).frame(height:22).padding(.horizontal,6)
+                    }
                     heading
-                    VStack(spacing:0) {
+                    VStack(spacing:8) {
                         ForEach(m.visibleMessages){entry in
                             row(entry).frame(height:56)
                         }
                     }.padding(.leading,PanelGrid.inset).padding(.trailing,PanelGrid.trailing)
                 } else if !m.hasActivity && converter.pending.isEmpty && devices.connected.isEmpty {
                     VStack(spacing:9) {
-                        Image(systemName:"bell").font(.system(size:24,weight:.light)).foregroundStyle(.white.opacity(0.4))
-                        Text("暂无通知").font(.system(size:12)).foregroundStyle(.white.opacity(0.55))
+                        Image(systemName:"bell").font(.system(size:24,weight:.light)).foregroundStyle(Color.primary.opacity(0.4))
+                        Text("暂无通知").font(.system(size:12)).foregroundStyle(Color.primary.opacity(0.55))
                     }.frame(maxWidth:.infinity).frame(height:82)
                 }
         }
     }
     var content:some View {
-        VStack(spacing:20) {
+        VStack(spacing:16) {
             sections
             if m.section == .conversion {ConversionView(store:converter,owner:flowPanel,interacting:Binding(get:{m.favoriteInteraction},set:{m.favoriteInteraction=$0}))}
+            else if m.section == .aesthetics {AestheticsView(store:aesthetics,requestKeyboard:{NSApp.activate(ignoringOtherApps:true);flowPanel.makeKeyAndOrderFront(nil)},interacting:Binding(get:{m.favoriteInteraction},set:{m.favoriteInteraction=$0}))}
             else if m.section == .favorites {FavoritesView(store:favorites,interacting:Binding(get:{m.favoriteInteraction},set:{m.favoriteInteraction=$0}),requestKeyboard:{NSApp.activate(ignoringOtherApps:true);flowPanel.makeKeyAndOrderFront(nil)},owner:flowPanel)}
             else if m.shelf {shelfContent}
             else {CompactScrollView {notificationContent}}
@@ -1359,8 +1434,10 @@ struct Cloud:View {
         .animation(reduce || m.resizing ? nil:motion,value:m.contentWidth)
         .onChange(of:m.contentWidth){positionPanel()}
         .onChange(of:m.expanded){if !m.expanded {m.favoriteInteraction=false;flowPanel.resignKey()}}
-        .environment(\.colorScheme,.dark)
-        .foregroundStyle(.white)
+        .onAppear {flowPanel.appearance=NSAppearance(named:lightAppearance ? .aqua:.darkAqua)}
+        .onChange(of:lightAppearance) {flowPanel.appearance=NSAppearance(named:lightAppearance ? .aqua:.darkAqua)}
+        .environment(\.colorScheme,lightAppearance ? .light:.dark)
+        .foregroundStyle(.primary)
         .padding(.top,10)
         .frame(width:m.windowWidth,height:PanelGrid.canvasHeight,alignment:.top)
         .overlay(alignment:.top) {
@@ -1368,7 +1445,7 @@ struct Cloud:View {
                 Button { actions.clicked() } label: {
                     Color.black.opacity(0.01).frame(width:m.triggerWidth,height:10).contentShape(Rectangle())
                 }.buttonStyle(.plain).accessibilityLabel("展开流体云")
-                 .accessibilityValue(m.plan.map { $0.title+" "+$0.countLabel+" "+$0.steps[$0.current] } ?? (m.chat ? "ChatGPT 正在处理" : "通知，电量 "+m.power))
+                 .accessibilityValue(m.plan.map { $0.title+" "+$0.countLabel+" "+$0.steps[$0.current] } ?? (m.chat ? (m.clients.first{$0.signal == .active}?.name ?? "客户端")+" 正在处理" : "通知，电量 "+m.power))
             }
         }
     }
@@ -1378,8 +1455,9 @@ struct FileDrop:DropDelegate {
     let m:Monitor
     func validateDrop(info:DropInfo)->Bool {info.hasItemsConforming(to:[UTType.fileURL.identifier,UTType.url.identifier,UTType.plainText.identifier]) && !m.busy && !dialogActive}
     func dropEntered(info:DropInfo) {
-        if m.section != .conversion || !info.hasItemsConforming(to:[UTType.fileURL.identifier]) {
-            m.section=info.hasItemsConforming(to:[UTType.fileURL.identifier]) ? .shelf:.favorites
+        let files=info.hasItemsConforming(to:[UTType.fileURL.identifier])
+        if !((m.section == .conversion && files) || (m.section == .aesthetics && !files)) {
+            m.section=files ? .shelf:.favorites
         }
         m.dragTarget=true
         interaction.open(now:ProcessInfo.processInfo.systemUptime,allowance:3)
@@ -1390,13 +1468,14 @@ struct FileDrop:DropDelegate {
     func performDrop(info:DropInfo)->Bool {
         m.dragTarget=false
         if !info.hasItemsConforming(to:[UTType.fileURL.identifier]) {
+            let collectingImages=m.section == .aesthetics
             let providers=info.itemProviders(for:[UTType.url.identifier,UTType.plainText.identifier])
             for provider in providers.prefix(8) {
                 let type=provider.hasItemConformingToTypeIdentifier(UTType.url.identifier) ? UTType.url.identifier:UTType.plainText.identifier
                 provider.loadItem(forTypeIdentifier:type,options:nil) {item,_ in
                     let text=(item as? URL)?.absoluteString ?? (item as? String) ?? (item as? Data).flatMap{String(data:$0,encoding:.utf8)}
                     DispatchQueue.main.async {
-                        if let text {_ = favoriteStore.add(text)}
+                        if let text {if collectingImages {aestheticStore.add(text)} else {_ = favoriteStore.add(text)}}
                         else {favoriteStore.feedback="未能读取内容，请粘贴后收藏"}
                     }
                 }
@@ -1427,8 +1506,8 @@ final class MenuActions: NSObject {
         let dialog=NSAlert()
         let hasAccess=AXIsProcessTrusted()
         let connected=model.linked && hasAccess
-        dialog.messageText = connected ? "管理通知和任务" : "连接系统横幅与 ChatGPT"
-        dialog.informativeText = "需在系统设置中允许辅助功能。开启后会读取通知横幅文字和 ChatGPT 按钮状态。最多 30 条预览保留在内存中，可能在共享屏幕时显示。不会上传。仅尝试识别桌面端正在生成的状态，不能读取云端任务清单。"
+        dialog.messageText = connected ? "管理通知和任务" : "连接通知与任务状态"
+        dialog.informativeText = "开启辅助功能后，可读取微信、飞书等应用的系统横幅，以及 TRAE / Codex / ChatGPT 的任务按钮状态。真实步骤需由任务上报，内容仅保存在本机。"
         dialog.addButton(withTitle:connected ? "断开连接":(model.linked ? "打开辅助功能设置":"开启并检查权限"))
         dialog.addButton(withTitle:"取消")
         if model.linked && !AXIsProcessTrusted(){dialog.addButton(withTitle:"断开连接")}
@@ -1458,7 +1537,11 @@ final class MenuActions: NSObject {
                 Source(plan.destination,"list.bullet").open(plan.title,details:plan.summary)
                 return
             }
-            if model.chat {Source.chat.open("ChatGPT");return}
+            if let report=model.reportedTasks.first {
+                Source(report.plan.destination,"list.bullet").open(report.plan.title,details:report.plan.summary)
+                return
+            }
+            if model.chat,let client=model.clients.first(where:{$0.signal == .active}) {Source(.application(client.id)).open(client.name);return}
             if model.fraction != nil {
                 model.activeSource.open(model.title,details:model.title+" · "+model.detail)
                 return
@@ -1582,11 +1665,11 @@ NSWorkspace.shared.notificationCenter.addObserver(forName:NSWorkspace.didActivat
 NSWorkspace.shared.notificationCenter.addObserver(forName:NSWorkspace.didLaunchApplicationNotification,object:nil,queue:.main){_ in
     noticeSources=notificationSources()
 }
-if model.linked && !AXIsProcessTrusted() && !UserDefaults.standard.bool(forKey:"requestedNotificationAccess") {
-    UserDefaults.standard.set(true,forKey:"requestedNotificationAccess")
-    AXIsProcessTrustedWithOptions(["AXTrustedCheckOptionPrompt":true] as CFDictionary)
+let taskReports=TaskReports {reports,completed in
+    if model.reportedTasks != reports {model.reportedTasks=reports}
+    for task in completed {model.alert(task.client+" · "+task.plan.title+" 已完成",Source(task.plan.destination,"checkmark.circle"),task.plan.summary)}
 }
-Timer.scheduledTimer(withTimeInterval:1,repeats:true){_ in model.refresh(); updateLinks() }
+Timer.scheduledTimer(withTimeInterval:1,repeats:true){_ in model.refresh(); updateLinks();taskReports.scan() }
 deviceWatcher.onChange={device,connected in
     devicePresentation.enqueue(device,connected:connected)
 }

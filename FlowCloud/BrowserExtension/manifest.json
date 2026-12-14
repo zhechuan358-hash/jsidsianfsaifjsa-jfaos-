@@ -1,15 +1,19 @@
 {
   "manifest_version": 3,
   "name": "流体云收藏",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "把浏览器书签、当前网页和小红书收藏保存到本机流体云。",
   "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEA53WDDaI8jNX85Y48a48zjYzdn9DHOFhIS8I0dBM8tC+oXykv/kCL8QxaPES1HIDDFwhUq13NtDUSOxD0FGI0uOlcNi/RtG3/mqZkZtkWB+f+S13HHLuPidp9yu95Mal5fGMoaHAWhTxOgCsHtxitKYaUdbYiKgd5v5lYs96PlIM8/2MI1Ap67h3fhb+X3Rp2/DZZQHzBWlYCPz1tQgdJyht8mVo3XBj8M/CmBsRWv2PeAeUQv6WfmlWwBYexWczhbmZyaK6wSxvxtknKTxm0PvPt5Lk3LQ9sPvzNBm8+jQxfQGS8eCdIrh3jVN4CfeVcLKS682Ifd0sFuAeEXFhnMwIDAQAB",
-  "permissions": ["activeTab", "scripting", "bookmarks", "nativeMessaging"],
+  "permissions": ["activeTab", "scripting", "bookmarks", "nativeMessaging", "contextMenus"],
   "background": { "service_worker": "background.js" },
   "action": { "default_title": "收藏当前网页到流体云" },
   "content_scripts": [{
     "matches": ["https://www.xiaohongshu.com/*"],
     "js": ["capture.js", "site.js"],
+    "run_at": "document_idle"
+  }, {
+    "matches": ["https://*.pinterest.com/*", "https://huaban.com/*", "https://www.huaban.com/*"],
+    "js": ["capture.js", "image-site.js"],
     "run_at": "document_idle"
   }]
 }

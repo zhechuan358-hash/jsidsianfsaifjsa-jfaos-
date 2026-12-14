@@ -32,7 +32,7 @@ private struct ThinScrollBar: ViewModifier {
             } action: { _, value in metrics = value }
             .overlay(alignment: .topTrailing) {
                 if metrics.scrollable {
-                    Capsule().fill(.white.opacity(hovering || dragStart != nil ? 0.55 : 0.26))
+                    Capsule().fill(Color.primary.opacity(hovering || dragStart != nil ? 0.55 : 0.26))
                         .frame(width: 3, height: metrics.thumbHeight)
                         .frame(width: 12)
                         .contentShape(Rectangle())

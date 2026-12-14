@@ -1,0 +1,58 @@
+from pathlib import Path
+import subprocess, tempfile
+
+root=Path(__file__).resolve().parent.parent
+with tempfile.TemporaryDirectory(prefix='flowcloud-ui-') as temporary:
+    directory=Path(temporary)
+    source=(root/'main.swift').read_text().split('let status = NSStatusBar.system.statusItem')[0]
+    source=source.replace('let instanceFD=prepareLaunch()','let instanceFD:Int32 = -1')
+    source=source.replace('let store=FavoriteStore()','let store=FavoriteStore(file:fixtureDirectory.appendingPathComponent("favorites.json"))')
+    source=source.replace('let browserInbox = BrowserInbox {','let browserInbox = BrowserInbox(directory:fixtureDirectory.appendingPathComponent("inbox")) {')
+    source=source.replace('NSApp.activate(ignoringOtherApps:true);flowPanel.makeKeyAndOrderFront(nil)','')
+    source='let fixtureDirectory=URL(fileURLWithPath:CommandLine.arguments[1],isDirectory:true)\n'+source
+    source+=r'''
+func positionPanel() {}
+model.expanded=true;model.linked=false;model.gap=180;model.noticeHealth="辅助功能待授权"
+let output=URL(fileURLWithPath:CommandLine.arguments[2],isDirectory:true)
+struct Snapshot: View {
+    var section: PanelSection
+    var light: Bool
+    var body: some View {
+        VStack(spacing:8) {
+            Wing(m:model).frame(width:model.triggerWidth,height:32)
+            Cloud(m:model).content.frame(width:model.contentWidth).fixedSize(horizontal:false,vertical:true)
+                .modifier(LiquidSurface(neckWidth:model.neckWidth)).foregroundStyle(.primary).environment(\.colorScheme,light ? .light:.dark)
+        }.padding(.horizontal,24).padding(.bottom,24).frame(width:520,alignment:.top).background(light ? Color(white:0.88):Color(white:0.12))
+    }
+}
+for (name,section,light) in [("转换-暗",PanelSection.conversion,false),("转换-亮",.conversion,true),("审美-暗",.aesthetics,false),("通知-暗",.notifications,false),("最小宽度-暗",.conversion,false)] {
+    model.preferredWidth=name.hasPrefix("最小宽度") ? 340:nil
+    if name.hasPrefix("最小宽度") {model.paused=1500}
+    UserDefaults.standard.set(light,forKey:"lightAppearance")
+    model.section=section
+    let host=NSHostingView(rootView:Snapshot(section:section,light:light))
+    host.frame=NSRect(x:0,y:0,width:520,height:420)
+    let window=NSWindow(contentRect:host.frame,styleMask:.borderless,backing:.buffered,defer:false)
+    window.appearance=NSAppearance(named:light ? .aqua:.darkAqua)
+    window.contentView=host
+    host.layoutSubtreeIfNeeded()
+    let fitting=host.fittingSize
+    host.frame=NSRect(x:0,y:0,width:520,height:fitting.height)
+    host.layoutSubtreeIfNeeded()
+    guard let bitmap=host.bitmapImageRepForCachingDisplay(in:host.bounds) else {fatalError("Snapshot unavailable")}
+    host.cacheDisplay(in:host.bounds,to:bitmap)
+    try bitmap.representation(using:.png,properties:[:])!.write(to:output.appendingPathComponent("FlowCloud-"+name+".png"))
+    print(name+": "+String(format:"%.0f × %.0f pt",fitting.width,fitting.height))
+    precondition(fitting.width<=521 && fitting.height<520,"Panel exceeds canvas")
+}
+UserDefaults.standard.removeObject(forKey:"lightAppearance")
+'''
+    swift=directory/'main.swift';swift.write_text(source)
+    files=['ConversionEngine.swift','Conversion.swift','Favorites.swift','Aesthetics.swift','PanelTheme.swift','TaskReports.swift','BrowserCapture.swift','BrowserInbox.swift','LiquidSurface.swift','DeviceConnections.swift','DevicePresentation.swift','ActivityGlyph.swift','ThinScrollBar.swift','FluidTabs.swift','HoverContext.swift']
+    # All collection data and background callbacks stay in this temporary fixture.
+    aesthetic=directory/'Aesthetics.swift'
+    aesthetic.write_text((root/'Aesthetics.swift').read_text().replace('AestheticStore()}','AestheticStore(directory:fixtureDirectory.appendingPathComponent("images"))}'))
+    files.remove('Aesthetics.swift')
+    executable=directory/'render'
+    subprocess.run(['swiftc','-module-cache-path','/tmp/flowModules','-O',str(swift),str(aesthetic),*[str(root/name) for name in files],'-o',str(executable)],check=True)
+    subprocess.run([str(executable),str(directory),str(root.parent)],check=True)

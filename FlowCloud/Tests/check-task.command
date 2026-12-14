@@ -26,6 +26,16 @@ grep -qx '@open codex://threads/00000000-0000-0000-0000-000000000001' "$d/local.
 if "$d/task" --open 'javascript:foo' '错误' 1 '验证' 2>/dev/null; then exit 1; fi
 "$d/task" clear
 test ! -e "$d/local.flowcloud-task.txt"
+report_id=00000000-0000-0000-0000-000000000001
+"$d/task" --client trae --id "$report_id" 'TRAE任务' 1 '实现' '验证'
+"$d/task" --client codex --id "$report_id" 'Codex任务' 2 '实现' '验证'
+test "$(sed -n '2p' "$d/local.flowcloud-tasks/trae--$report_id.task")" = 1
+test "$(sed -n '2p' "$d/local.flowcloud-tasks/codex--$report_id.task")" = 2
+"$d/task" --client trae --id "$report_id" done
+test "$(sed -n '2p' "$d/local.flowcloud-tasks/trae--$report_id.task")" = done
+"$d/task" --client trae --id "$report_id" clear
+test ! -e "$d/local.flowcloud-tasks/trae--$report_id.task"
+test -e "$d/local.flowcloud-tasks/codex--$report_id.task"
 {
 echo 'import Foundation'
 sed -n '/^enum Destination:/,/^final class Monitor:/{ /^final class Monitor:/!p; }' main.swift

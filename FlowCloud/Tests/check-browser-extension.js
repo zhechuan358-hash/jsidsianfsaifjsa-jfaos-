@@ -10,6 +10,7 @@ const sent = [];
 const snapshot = { id: webcrypto.randomUUID(), url: 'https://example.org/read', title: '标题', summary: '正文', author: '' };
 let reject = false;
 const chrome = {
+  contextMenus: { create: () => {}, onClicked: { addListener: fn => handlers.image = fn } },
   action: { onClicked: { addListener: (fn) => handlers.action = fn }, setBadgeBackgroundColor: async () => {}, setBadgeText: async () => {}, setTitle: async () => {} },
   scripting: { executeScript: async (args) => args.files ? [] : [{ result: snapshot }] },
   bookmarks: { onCreated: { addListener: (fn) => handlers.bookmark = fn } },
@@ -35,6 +36,17 @@ vm.runInNewContext(fs.readFileSync(path.join(base, 'background.js'), 'utf8'), { 
   reject = true;
   const failure = await new Promise(resolve => handlers.message({ type: 'site-favorite', capture: note }, { tab: { id: 1 }, url: note.url }, resolve));
   assert.equal(failure.ok, false);
+  reject = false;
+  const pin={...snapshot,url:'https://www.pinterest.com/pin/123/',kind:'image',image:'https://i.pinimg.com/1.jpg'};
+  const pinResult=await new Promise(resolve=>handlers.message({type:'image-favorite',capture:pin},{tab:{id:1},url:pin.url},resolve));
+  assert.equal(pinResult.ok,true);
+  assert.equal(sent.at(-1).kind,'image');
+  await handlers.bookmark('pin-bookmark',{url:pin.url,title:'网页书签'});
+  assert.equal(sent.at(-1).kind,undefined,'Pin bookmarks must remain web favorites');
+  await handlers.image({menuItemId:'flowcloud-image',srcUrl:pin.image,pageUrl:pin.url},{id:1,title:'作品'});
+  assert.equal(sent.at(-1).kind,'image');
+  assert.equal(sent.at(-1).image,pin.image);
+  console.log('Image capture, independent bookmark routing and image context menu passed');
   console.log('Toolbar, new bookmarks, site capture, navigation races and unavailable host passed');
   let listener;
   let mutation;
