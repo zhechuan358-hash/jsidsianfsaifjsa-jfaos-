@@ -3,7 +3,7 @@ set -eu
 cd "$(dirname "$0")"
 dir=Release/FlowCloud.app/Contents
 mkdir -p "$dir/MacOS"
-swiftc -module-cache-path "/tmp/flowModules" -O main.swift -o "$dir/MacOS/FlowCloud"
+swiftc -module-cache-path "/tmp/flowModules" -O main.swift Favorites.swift LiquidSurface.swift DeviceConnections.swift ActivityGlyph.swift -o "$dir/MacOS/FlowCloud"
 cat > "$dir/Info.plist" <<'END'
 <plist version="1.0"><dict>
 <key>CFBundleIdentifier</key><string>local.flowcloud</string>
@@ -12,6 +12,7 @@ cat > "$dir/Info.plist" <<'END'
 <key>CFBundlePackageType</key><string>APPL</string>
 <key>LSUIElement</key><true/>
 <key>LSMinimumSystemVersion</key><string>26.0</string>
+<key>NSBluetoothAlwaysUsageDescription</key><string>在流体云中显示已连接蓝牙设备的状态。</string>
 </dict></plist>
 END
 codesign --force --sign - Release/FlowCloud.app

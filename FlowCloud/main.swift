@@ -30,7 +30,7 @@ func ticks() -> [UInt32]? {
 let folder = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support/FlowCloud")
 let input = folder.appendingPathComponent("progress")
 enum Destination: Equatable {
-    case conversation(UUID), web(URL), file(URL), application(String), battery, detail
+    case conversation(UUID), web(URL), file(URL), application(String), battery, bluetooth, detail
     static func parse(_ raw:String) -> Destination {
         guard !raw.isEmpty, raw.utf8.count <= 2048,
               !raw.unicodeScalars.contains(where:{CharacterSet.controlCharacters.contains($0)}) else {return .detail}
@@ -55,6 +55,7 @@ enum Destination: Equatable {
         case let .conversation(id):return URL(string:"codex://threads/"+id.uuidString.lowercased())
         case let .web(u),let .file(u):return u
         case .battery:return URL(string:"x-apple.systempreferences:com.apple.Battery-Settings.extension")
+        case .bluetooth:return URL(string:"x-apple.systempreferences:com.apple.BluetoothSettings")
         default:return nil
         }
     }
@@ -65,6 +66,7 @@ enum Destination: Equatable {
         case .file(let url): return "查看 "+url.lastPathComponent
         case .application:return "打开应用"
         case .battery:return "打开电池设置"
+        case .bluetooth:return "打开蓝牙设置"
         case .detail:return "查看详情"
         }
     }
@@ -166,12 +168,25 @@ struct NotificationVisit {
     let expires=Date().addingTimeInterval(5)
 }
 
+enum PanelSection { case notifications, shelf, favorites }
 final class Monitor: ObservableObject {
     @Published var expanded = false
-    @Published var shelf = false
+    @Published var section: PanelSection = .notifications
+    @Published var preferredWidth: CGFloat?
+    @Published var maximumWidth: CGFloat = 720
+    var resizing = false
+    var contentWidth: CGFloat {
+        return min(maximumWidth,max(340,preferredWidth ?? 472))
+    }
+    var windowWidth: CGFloat { contentWidth + 46 }
+    var shelf: Bool {
+        get { section == .shelf }
+        set { section = newValue ? .shelf : .notifications }
+    }
     @Published var files: [URL] = []
     @Published var fileFeedback = ""
     @Published var dragTarget = false
+    var favoriteInteraction = false
     @Published var bar: CGFloat = 32
     @Published var gap: CGFloat = 180
     @Published var messages: [Entry] = []
@@ -374,7 +389,11 @@ func prepareLaunch() -> Int32 {
 }
 let instanceFD=prepareLaunch()
 let model = Monitor()
+let deviceWatcher = DeviceWatcher()
+let favoriteStore = MainActor.assumeIsolated { FavoriteStore() }
 final class IslandPanel:NSPanel {
+    var acceptsInput = false
+    override var canBecomeKey: Bool { acceptsInput }
     override func constrainFrameRect(_ frameRect:NSRect,to screen:NSScreen?)->NSRect {frameRect}
 }
 let flowPanel = IslandPanel(contentRect:.zero,styleMask:[.borderless,.nonactivatingPanel],backing:.buffered,defer:false)
@@ -384,8 +403,8 @@ final class Trigger:NSButton {
     override func resetCursorRects(){addCursorRect(bounds,cursor:.pointingHand)}
     override func draggingEntered(_ sender:NSDraggingInfo)->NSDragOperation {
         guard !hidden, !model.busy, !dialogActive,
-              sender.draggingPasteboard.canReadObject(forClasses:[NSURL.self],options:[.urlReadingFileURLsOnly:true]) else {return []}
-        model.shelf=true
+              sender.draggingPasteboard.canReadObject(forClasses:[NSURL.self,NSString.self],options:nil) else {return []}
+        model.section=sender.draggingPasteboard.canReadObject(forClasses:[NSURL.self],options:[.urlReadingFileURLsOnly:true]) ? .shelf:.favorites
         model.dragTarget=true
         interaction.open(now:ProcessInfo.processInfo.systemUptime,allowance:3)
         expand(true)
@@ -397,7 +416,11 @@ final class Trigger:NSButton {
     override func performDragOperation(_ sender:NSDraggingInfo)->Bool {
         model.dragTarget=false
         let urls=sender.draggingPasteboard.readObjects(forClasses:[NSURL.self],options:[.urlReadingFileURLsOnly:true]) as? [URL] ?? []
-        return model.stash(urls)
+        if !urls.isEmpty {return model.stash(urls)}
+        if let text=sender.draggingPasteboard.string(forType:.string) ?? sender.draggingPasteboard.string(forType:.URL) {
+            return favoriteStore.add(text) != nil
+        }
+        return false
     }
 }
 var hidden = false
@@ -416,6 +439,10 @@ struct NotchInteraction {
     mutating func open(now:Double,allowance:Double) {
         self=NotchInteraction()
         grace=now+allowance
+    }
+    mutating func restore(now:Double,expanded:Bool) {
+        self=NotchInteraction()
+        if expanded {grace=now+0.5}
     }
     mutating func update(now:Double, trigger:Bool, card:Bool, expanded:Bool, dragging:Bool)->Action {
         if !trigger { entered=nil;waitForExit=false }
@@ -460,11 +487,11 @@ func track() {
     let x=abs(p.x-r.midX), y=r.maxY-p.y
     // Keep the bridge between the notch and the detached glass live.
     let overTrigger=y>=0 && y<=r.height+5 && x<r.width/2
-    let overCard=model.expanded && x<177 && y>=r.height && y<=r.height+8+model.surfaceHeight
-    let overPreview=model.banner && x<177 && y>=r.height+8 && y<=r.height+68
+    let overCard=model.expanded && x<model.contentWidth/2 && y>=r.height && y<=r.height+8+model.surfaceHeight
+    let overPreview=model.banner && x<model.contentWidth/2 && y>=r.height+8 && y<=r.height+68
     flowPanel.ignoresMouseEvents = !overPreview && !(overCard && y>=r.height+8) && !(overTrigger && y<=r.height)
     if overPreview { model.until=max(model.until,Date().addingTimeInterval(2)) }
-    switch interaction.update(now:ProcessInfo.processInfo.systemUptime,trigger:overTrigger,card:overCard || model.dragTarget,expanded:model.expanded,dragging:NSEvent.pressedMouseButtons != 0) {
+    switch interaction.update(now:ProcessInfo.processInfo.systemUptime,trigger:overTrigger,card:overCard || model.dragTarget || model.favoriteInteraction || model.resizing,expanded:model.expanded,dragging:NSEvent.pressedMouseButtons != 0) {
     case .show: expand(true)
     case .hide: expand(false)
     case .none: break
@@ -472,6 +499,14 @@ func track() {
 }
 func showPanel() {
     if !hidden && !model.busy { flowPanel.orderFrontRegardless();hitPanel.orderFrontRegardless() }
+}
+func restoreOverlay() {
+    guard !hidden, !model.busy, !dialogActive else {return}
+    positionPanel()
+    // Each Space and application set needs the floating windows ordered again.
+    showPanel()
+    interaction.restore(now:ProcessInfo.processInfo.systemUptime,expanded:model.expanded)
+    track()
 }
 @discardableResult
 func copyScreenshot(_ data:Data)->Bool {
@@ -622,7 +657,7 @@ struct Source:Equatable {
             let viewable:Set<String>=["png","jpg","jpeg","heic","gif","webp","mov","mp4","m4v","mp3","wav","pdf","txt","md","rtf","docx","pptx","xlsx"]
             if attrs.isRegularFile==true && viewable.contains(url.pathExtension.lowercased()) && !FileManager.default.isExecutableFile(atPath:url.path) && ws.open(url){return}
             ws.activateFileViewerSelecting([url])
-        case .conversation,.web,.battery:
+        case .conversation,.web,.battery,.bluetooth:
             guard let url=destination.link else{return}
             if !NSWorkspace.shared.open(url) {showTaskInfo(title,"无法打开目标，请检查链接或应用。")}
         }
@@ -918,10 +953,11 @@ struct Wing:View {
             Group {
                 if m.showingAppNotice && (m.banner || m.expanded),let latest=m.preview {SourceIcon(source:latest.source,size:20)}
                 else if let plan=m.plan {
-                    SourceIcon(source:Source(plan.destination,"list.bullet"),size:20)
+                    ActivityGlyph(size:20)
                         .overlay(Circle().trim(from:0,to:CGFloat(plan.current)/CGFloat(plan.steps.count))
                         .stroke(.mint,style:StrokeStyle(lineWidth:1.6,lineCap:.round)).rotationEffect(.degrees(-90)).padding(-2))
-                } else if m.chat {SourceIcon(source:.chat,size:21)}
+                } else if m.chat {ActivityGlyph(size:21)}
+                else if m.fraction != nil && (!m.task.isEmpty || m.paused == nil) {ActivityGlyph(size:20)}
                 else if m.fraction != nil {SourceIcon(source:m.activeSource,size:20)}
                 else if m.banner, let latest=m.preview {SourceIcon(source:latest.source,size:20)}
                 else if !m.files.isEmpty {
@@ -955,37 +991,31 @@ struct QuietButton:ButtonStyle {
 struct NotchSlide:ViewModifier,Animatable {
     var progress:CGFloat
     let collapsedWidth:CGFloat
+    let expandedWidth:CGFloat
     var animatableData:CGFloat {
         get {progress}
         set {progress=newValue}
     }
     func body(content:Content)->some View {
-        let t=min(1,max(0,progress))
-        let ratio=min(0.85,max(0.32,collapsedWidth/354))
+        let t=min(1.12,max(-0.08,progress))
+        let ratio=min(0.85,max(0.32,collapsedWidth/expandedWidth))
         content
             .visualEffect { item,geometry in
                 item.offset(y:-(geometry.size.height+9)*(1-t))
             }
             .scaleEffect(x:ratio+(1-ratio)*t,y:1,anchor:.top)
-            .opacity(min(1,t*3.5))
+            .opacity(min(1,max(0,t*5)))
     }
 }
 struct Cloud:View {
     @ObservedObject var m:Monitor
+    @ObservedObject private var favorites = favoriteStore
+    @ObservedObject private var devices = deviceWatcher
+    @Namespace private var tabGlass
+    @State private var resizeStart: CGFloat?
     @Environment(\.accessibilityReduceMotion) var reduce
-    @Environment(\.accessibilityReduceTransparency) var solid
     @State private var expandedHeight:CGFloat=132
-    var motion:Animation {reduce ? .easeOut(duration:0.14):.spring(response:0.44,dampingFraction:0.88,blendDuration:0.12)}
-    func shortcut(_ label:String,_ symbol:String,_ key:String,_ perform:@escaping ()->Void)->some View {
-        Button(action:perform) {
-            HStack(spacing:PanelGrid.gap) {
-                Image(systemName:symbol).font(.system(size:15,weight:.medium)).foregroundStyle(.mint).frame(width:PanelGrid.slot)
-                Text(label).font(.system(size:13,weight:.medium))
-                Spacer(minLength:4)
-                Text(key).font(.system(size:11,weight:.medium)).foregroundStyle(.white.opacity(0.62))
-            }.padding(.leading,PanelGrid.inset).padding(.trailing,PanelGrid.trailing).frame(height:38).contentShape(Capsule())
-        }.buttonStyle(QuietButton(filled:true))
-    }
+    var motion:Animation {reduce ? .easeOut(duration:0.14):.spring(response:0.52,dampingFraction:0.64,blendDuration:0.08)}
     func row(_ e:Entry) -> some View {
         JumpRow(source:e.source,title:e.text,details:e.details,snapshot:e.snapshot,notificationApp:e.notificationKey?.bundleIdentifier) {
             VStack(alignment:.leading,spacing:2) {
@@ -999,10 +1029,10 @@ struct Cloud:View {
     }
     var heading:some View {
         HStack(spacing:PanelGrid.gap) {
-            Image(systemName:m.shelf ? "tray" : (m.visibleMessages.isEmpty ? (m.hasActivity ? "list.bullet":"bell"):"bell.fill"))
+            Image(systemName:m.section == .favorites ? "bookmark" : (m.shelf ? "tray" : (m.visibleMessages.isEmpty ? (m.hasActivity ? "list.bullet":"bell"):"bell.fill")))
                 .font(.system(size:14,weight:.medium)).foregroundStyle(m.visibleMessages.isEmpty ? .white.opacity(0.72):Color.mint).frame(width:PanelGrid.slot)
-            Text(m.shelf ? "文件暂存" : (m.visibleMessages.isEmpty ? (m.hasActivity ? "任务进度":"暂无新通知"):(m.visibleMessages.first?.source.name ?? "通知"))).font(.system(size:14,weight:.semibold))
-            if !m.shelf && !m.visibleMessages.isEmpty {
+            Text(m.section == .favorites ? "我的收藏" : (m.shelf ? "文件暂存" : (m.visibleMessages.isEmpty ? (m.hasActivity ? "任务进度":"暂无新通知"):(m.visibleMessages.first?.source.name ?? "通知")))).font(.system(size:14,weight:.semibold))
+            if m.section == .notifications && !m.visibleMessages.isEmpty {
                 Text(String(m.visibleMessages.count)).font(.caption).foregroundStyle(.secondary)
                 Button("清空"){m.clearVisibleNotifications()}.buttonStyle(.plain).font(.caption).foregroundStyle(.secondary)
                 if let next=m.messages.first(where:{$0.source.group != m.visibleMessages.first?.source.group}) {
@@ -1026,22 +1056,26 @@ struct Cloud:View {
                         HStack {
                             Text(plan.title).font(.system(size:13,weight:.semibold)).lineLimit(1).truncationMode(.middle)
                             Spacer(minLength:6)
+                            ActivityGlyph(size:19)
                             Text(plan.countLabel).monospacedDigit().foregroundStyle(.mint)
                         }
                         Text(plan.steps[plan.current]).lineLimit(1)
-                        if plan.current+1 < plan.steps.count {
-                            Text("下一步  " + plan.steps[plan.current+1]).lineLimit(1).foregroundStyle(.secondary)
+                        HStack(spacing:4) {
+                            ForEach(plan.steps.indices,id:\.self) {index in
+                                Capsule().fill(index < plan.current ? Color.mint : (index == plan.current ? Color.blue:Color.white.opacity(0.12)))
+                                    .frame(height:3)
+                            }
                         }
                     }
                 }
             }
-            if m.linked && m.plan?.destination.link?.scheme != "codex" && (m.task.isEmpty || m.jobSource.destination.link?.scheme != "codex") {
+            if m.chat && m.plan?.destination.link?.scheme != "codex" && (m.task.isEmpty || m.jobSource.destination.link?.scheme != "codex") {
                 JumpRow(source:.chat,title:"ChatGPT",iconSize:26) {
                     HStack(spacing:6) {
                         Text("ChatGPT")
                         Spacer(minLength:4)
-                        Text(m.trusted ? m.signal.label:"辅助功能待授权")
-                            .foregroundStyle(m.chat ? Color.mint : Color.secondary).lineLimit(1)
+                        ActivityGlyph(size:19)
+                        Text("正在处理").foregroundStyle(.mint).lineLimit(1)
                     }
                 }
             }
@@ -1052,6 +1086,7 @@ struct Cloud:View {
                             HStack {
                                 Text(m.title).lineLimit(1)
                                 Spacer()
+                                ActivityGlyph(size:19,active:!m.task.isEmpty || m.paused == nil)
                                 Text(m.detail).monospacedDigit().foregroundStyle(.mint)
                             }
                             ProgressView(value:m.fraction ?? 0).progressViewStyle(.linear).tint(.mint)
@@ -1066,46 +1101,49 @@ struct Cloud:View {
         }.font(.system(size:12,weight:.medium)).padding(.leading,PanelGrid.inset).padding(.trailing,PanelGrid.trailing)
     }
     var footer:some View {
-        HStack(spacing:12) {
+        HStack(spacing:10) {
+            Button {capture(false)} label:{Label("截图",systemImage:"viewfinder")}.help("选区截图 · ⌥⌘S")
+            Button {capture(true)} label:{Label("录屏",systemImage:"record.circle")}.help("选区录屏 · ⌥⌘R")
+            Rectangle().fill(.white.opacity(0.12)).frame(width:1,height:14)
             Button(action:m.toggle) {
-                HStack(spacing:PanelGrid.gap) {
+                HStack(spacing:5) {
                     Image(systemName:m.deadline != nil ? "pause.fill":(m.paused != nil ? "play.fill":"timer")).frame(width:PanelGrid.slot)
-                    Text(m.deadline != nil ? "暂停专注":(m.paused != nil ? "继续专注":"专注 25 分钟"))
+                    Text(m.deadline != nil || m.paused != nil ? m.detail : "专注").monospacedDigit()
                 }
                     .frame(height:26).contentShape(Rectangle())
-            }
+            }.help(m.deadline != nil ? "暂停专注":(m.paused != nil ? "继续专注":"专注 25 分钟"))
             if m.deadline != nil || m.paused != nil {
-                Button("结束"){m.deadline=nil;m.paused=nil;m.refresh()}
+                Button {m.deadline=nil;m.paused=nil;m.refresh()} label:{Image(systemName:"stop.fill")}.help("结束专注")
             }
             Spacer()
-            Button { NSApp.terminate(nil) } label:{
-                HStack(spacing:5){Image(systemName:"power");Text("退出")}.frame(height:26).contentShape(Rectangle())
-            }.help("退出流体云")
-        }.font(.system(size:12,weight:.medium)).foregroundStyle(.white.opacity(0.76)).buttonStyle(QuietButton()).padding(.leading,PanelGrid.inset).padding(.trailing,PanelGrid.trailing)
+            Button {actions.bridge()} label:{Image(systemName:"link").frame(width:24,height:28)}.help(m.connectionLabel+" · 管理通知连接").accessibilityLabel("管理通知连接")
+            Button {NSApp.terminate(nil)} label:{Image(systemName:"power").frame(width:24,height:28)}.help("退出流体云").accessibilityLabel("退出流体云")
+        }.font(.system(size:11,weight:.medium)).foregroundStyle(.white.opacity(0.60)).buttonStyle(QuietButton()).padding(.horizontal,6).frame(height:30)
     }
     var sections:some View {
-        HStack(spacing:4) {
-            section("通知","bell",selected:!m.shelf){m.shelf=false}
-            section("暂存","tray",selected:m.shelf){m.shelf=true}
-            Spacer(minLength:0)
-            if m.shelf && !m.files.isEmpty {
-                Button("清空暂存"){m.files.removeAll();m.fileFeedback=""}
-                    .font(.system(size:11)).foregroundStyle(.white.opacity(0.56)).buttonStyle(.plain)
-                    .help("只移除暂存引用，保留原文件")
-            }
-        }.padding(.horizontal,PanelGrid.inset)
+        HStack(spacing:7) {
+            section("通知","bell",selected:m.section == .notifications){m.section = .notifications}
+            section("暂存","tray",selected:m.shelf){m.section = .shelf}
+            section("收藏","bookmark",selected:m.section == .favorites){m.section = .favorites}
+        }.frame(maxWidth:.infinity,alignment:.leading)
     }
     func section(_ title:String,_ symbol:String,selected:Bool,action:@escaping ()->Void)->some View {
         Button(action:action) {
-            HStack(spacing:5) {
-                Image(systemName:symbol)
+            HStack(spacing:7) {
+                Image(systemName:symbol).foregroundStyle(selected ? Color.white:Color.white.opacity(0.5))
                 Text(title)
-                if symbol == "tray" && !m.files.isEmpty {Text(String(m.files.count)).monospacedDigit()}
-            }.font(.system(size:11,weight:.medium)).padding(.horizontal,12).frame(height:28)
-                .foregroundStyle(selected ? Color.mint : Color.white.opacity(0.56))
-                .background(.white.opacity(selected ? 0.10:0),in:Capsule())
+            }.font(.system(size:12,weight:selected ? .semibold:.medium)).padding(.horizontal,17).frame(height:34)
+                .foregroundStyle(selected ? Color.white:Color.white.opacity(0.5))
+                .background {
+                    if selected {
+                        Capsule().fill(Color(red:0.17,green:0.34,blue:1))
+                            .matchedGeometryEffect(id:"selection",in:tabGlass)
+                            .allowsHitTesting(false)
+                    }
+                }
+                .animation(reduce ? nil:.spring(response:0.32,dampingFraction:0.72),value:m.section)
                 .contentShape(Capsule())
-        }.buttonStyle(QuietButton()).accessibilityAddTraits(selected ? .isSelected:[])
+        }.buttonStyle(.plain).accessibilityAddTraits(selected ? .isSelected:[])
     }
     var shelfContent:some View {
         VStack(spacing:8) {
@@ -1114,11 +1152,9 @@ struct Cloud:View {
                     Image(systemName:m.dragTarget ? "tray.and.arrow.down.fill":"tray.and.arrow.down")
                         .font(.system(size:26,weight:.light)).foregroundStyle(.mint)
                         .symbolEffect(.bounce,value:m.dragTarget && !reduce)
-                    Text(m.dragTarget ? "松手，暂存到这里":"把文件拖到云上")
+                    Text(m.dragTarget ? "松手暂存":"拖入文件")
                         .font(.system(size:13,weight:.medium))
-                    Text("图片、文件夹都可以 · 用时拖出去")
-                        .font(.system(size:11)).foregroundStyle(.white.opacity(0.52))
-                }.frame(maxWidth:.infinity).frame(height:102)
+                }.frame(maxWidth:.infinity).frame(height:92)
             } else {
                 ScrollView {
                     LazyVGrid(columns:[GridItem(.flexible(),spacing:6),GridItem(.flexible(),spacing:6)],spacing:6) {
@@ -1152,24 +1188,37 @@ struct Cloud:View {
                     }
                 }.frame(height:CGFloat(min(2,(m.files.count+1)/2))*56-6).scrollBounceBehavior(.basedOnSize)
             }
-            HStack {
-                Text(m.fileFeedback.isEmpty ? "只暂存引用，原文件保持原位":m.fileFeedback).lineLimit(1)
-                Spacer(minLength:4)
-                if !m.files.isEmpty {Text("\(m.files.count)/8").monospacedDigit()}
-            }.font(.system(size:10)).foregroundStyle(.white.opacity(0.48))
+            if !m.files.isEmpty {
+                HStack {
+                    Text("\(m.files.count) 项").monospacedDigit()
+                    Spacer()
+                    Button("清空"){m.files.removeAll();m.fileFeedback=""}.buttonStyle(.plain).help("只移除暂存引用，保留原文件")
+                }.font(.system(size:10)).foregroundStyle(.white.opacity(0.48))
+            }
+            if !m.fileFeedback.isEmpty && !m.fileFeedback.hasPrefix("已暂存") {
+                Text(m.fileFeedback).font(.system(size:10)).foregroundStyle(.white.opacity(0.6)).frame(maxWidth:.infinity,alignment:.leading)
+            }
         }.padding(10)
             .background(RoundedRectangle(cornerRadius:18,style:.continuous).fill(.mint.opacity(m.dragTarget ? 0.10:0.025)))
             .overlay(RoundedRectangle(cornerRadius:18,style:.continuous).strokeBorder(.mint.opacity(m.dragTarget ? 0.65:0.12),style:StrokeStyle(lineWidth:1,dash:m.files.isEmpty ? [4,4]:[])))
             .animation(motion,value:m.dragTarget)
     }
     var content:some View {
-        VStack(spacing:10) {
-            heading
+        VStack(spacing:14) {
             sections
-            if m.shelf {shelfContent}
+            if m.section == .favorites {FavoritesView(store:favorites,interacting:Binding(get:{m.favoriteInteraction},set:{m.favoriteInteraction=$0}),requestKeyboard:{NSApp.activate(ignoringOtherApps:true);flowPanel.makeKeyAndOrderFront(nil)},owner:flowPanel)}
+            else if m.shelf {shelfContent}
             else {
-                if !m.showingAppNotice && (m.linked || m.hasActivity) { activity }
+                if m.hasActivity { activity }
+                if !devices.connected.isEmpty {
+                    HStack(spacing:8) {
+                        ForEach(devices.connected.prefix(3)) {device in
+                            DeviceBadge(device:device)
+                        }
+                    }.frame(maxWidth:.infinity,alignment:.leading)
+                }
                 if !m.visibleMessages.isEmpty {
+                    heading
                     ScrollView {
                         VStack(spacing:0) {
                             ForEach(m.visibleMessages){entry in
@@ -1177,18 +1226,29 @@ struct Cloud:View {
                             }
                         }.padding(.leading,PanelGrid.inset).padding(.trailing,PanelGrid.trailing)
                     }.frame(height:CGFloat(min(m.showingAppNotice ? 3 : (m.plan != nil ? 1 : (m.hasActivity ? 2:3)),m.visibleMessages.count))*44).scrollBounceBehavior(.basedOnSize)
+                } else if !m.hasActivity && devices.connected.isEmpty {
+                    VStack(spacing:9) {
+                        Image(systemName:"bell").font(.system(size:24,weight:.light)).foregroundStyle(.white.opacity(0.4))
+                        Text("暂无通知").font(.system(size:12)).foregroundStyle(.white.opacity(0.55))
+                    }.frame(maxWidth:.infinity).frame(height:82)
                 }
             }
-            HStack(spacing:8) {
-                shortcut("截图","viewfinder",m.unavailable.contains(1) ? "":"⌥⌘S"){capture(false)}
-                shortcut("录屏","record.circle",m.unavailable.contains(2) ? "":"⌥⌘R"){capture(true)}
-            }
+            Rectangle().fill(.white.opacity(0.08)).frame(height:0.5)
             footer
-        }.padding(.horizontal,15).padding(.top,14).padding(.bottom,10)
+        }.padding(.horizontal,18).padding(.top,16).padding(.bottom,12)
         .animation(motion,value:m.messages.count)
         .animation(motion,value:m.hasActivity)
-        .animation(reduce ? .easeOut(duration:0.12):.smooth(duration:0.18),value:m.shelf)
         .animation(motion,value:m.files.count)
+    }
+    func resizeEdge(_ leading:Bool)->some View {
+        Color.clear.frame(width:8).contentShape(Rectangle())
+            .onHover {over in if over {NSCursor.resizeLeftRight.push()} else {NSCursor.pop()}}
+            .gesture(DragGesture(minimumDistance:1).onChanged {value in
+                if resizeStart == nil {resizeStart=m.contentWidth}
+                m.resizing=true
+                m.preferredWidth=min(m.maximumWidth,max(340,(resizeStart ?? m.contentWidth)+(leading ? -2:2)*value.translation.width))
+            }.onEnded {_ in resizeStart=nil;m.resizing=false})
+            .help("拖动调整宽度")
     }
     var body:some View {
         ZStack(alignment:.top) {
@@ -1207,16 +1267,14 @@ struct Cloud:View {
                         .opacity(m.expanded ? 0:1).allowsHitTesting(!m.expanded && m.banner)
                         .accessibilityHidden(m.expanded || !m.banner)
                 }
-            }.frame(width:354,height:m.expanded ? expandedHeight:60,alignment:.top)
-                .background(Color.black.opacity(solid ? 0.97:0.26),in:RoundedRectangle(cornerRadius:25,style:.continuous))
-                .glassEffect(.regular,in:.rect(cornerRadius:25))
-                .overlay(RoundedRectangle(cornerRadius:25,style:.continuous).strokeBorder(.white.opacity(0.10),lineWidth:0.5))
-                .clipShape(RoundedRectangle(cornerRadius:25,style:.continuous))
-                .shadow(color:.black.opacity(0.20),radius:9,y:4)
+            }.frame(width:m.contentWidth,height:m.expanded ? expandedHeight:60,alignment:.top)
+                .modifier(LiquidSurface())
+                .overlay(alignment:.leading){if m.expanded {resizeEdge(true)}}
+                .overlay(alignment:.trailing){if m.expanded {resizeEdge(false)}}
                 .onGeometryChange(for:CGFloat.self){$0.size.height} action:{m.surfaceHeight=$0}
-                .onDrop(of:[UTType.fileURL.identifier],delegate:FileDrop(m:m))
-                .modifier(NotchSlide(progress:reduce ? 1:(m.expanded || m.banner ? 1:0),collapsedWidth:m.gap))
-                .opacity(m.expanded || m.banner ? 1:0)
+                .onDrop(of:[UTType.fileURL.identifier,UTType.url.identifier,UTType.plainText.identifier],delegate:FileDrop(m:m))
+                .modifier(NotchSlide(progress:reduce ? 1:(m.expanded || m.banner ? 1:0),collapsedWidth:m.gap,expandedWidth:m.contentWidth))
+                .opacity(reduce && !m.expanded && !m.banner ? 0:1)
                 .allowsHitTesting(m.expanded || m.banner)
                 .accessibilityHidden(!m.expanded && !m.banner)
         }
@@ -1225,11 +1283,14 @@ struct Cloud:View {
         .clipped()
         .animation(motion,value:m.expanded)
         .animation(motion,value:m.banner)
-        .animation(motion,value:expandedHeight)
+        .animation(reduce ? .easeOut(duration:0.12):.spring(response:0.42,dampingFraction:0.72),value:expandedHeight)
+        .animation(reduce || m.resizing ? nil:motion,value:m.contentWidth)
+        .onChange(of:m.contentWidth){positionPanel()}
+        .onChange(of:m.expanded){if !m.expanded {m.favoriteInteraction=false;flowPanel.resignKey()}}
         .environment(\.colorScheme,.dark)
         .foregroundStyle(.white)
         .padding(.top,10)
-        .frame(width:400,height:PanelGrid.canvasHeight,alignment:.top)
+        .frame(width:m.windowWidth,height:PanelGrid.canvasHeight,alignment:.top)
         .overlay(alignment:.top) {
             if !m.expanded {
                 Button { actions.clicked() } label: {
@@ -1243,9 +1304,9 @@ struct Cloud:View {
 
 struct FileDrop:DropDelegate {
     let m:Monitor
-    func validateDrop(info:DropInfo)->Bool {info.hasItemsConforming(to:[UTType.fileURL.identifier]) && !m.busy && !dialogActive}
+    func validateDrop(info:DropInfo)->Bool {info.hasItemsConforming(to:[UTType.fileURL.identifier,UTType.url.identifier,UTType.plainText.identifier]) && !m.busy && !dialogActive}
     func dropEntered(info:DropInfo) {
-        m.shelf=true
+        m.section=info.hasItemsConforming(to:[UTType.fileURL.identifier]) ? .shelf:.favorites
         m.dragTarget=true
         interaction.open(now:ProcessInfo.processInfo.systemUptime,allowance:3)
         expand(true)
@@ -1254,6 +1315,20 @@ struct FileDrop:DropDelegate {
     func dropUpdated(info:DropInfo)->DropProposal? {DropProposal(operation:.copy)}
     func performDrop(info:DropInfo)->Bool {
         m.dragTarget=false
+        if !info.hasItemsConforming(to:[UTType.fileURL.identifier]) {
+            let providers=info.itemProviders(for:[UTType.url.identifier,UTType.plainText.identifier])
+            for provider in providers.prefix(8) {
+                let type=provider.hasItemConformingToTypeIdentifier(UTType.url.identifier) ? UTType.url.identifier:UTType.plainText.identifier
+                provider.loadItem(forTypeIdentifier:type,options:nil) {item,_ in
+                    let text=(item as? URL)?.absoluteString ?? (item as? String) ?? (item as? Data).flatMap{String(data:$0,encoding:.utf8)}
+                    DispatchQueue.main.async {
+                        if let text {_ = favoriteStore.add(text)}
+                        else {favoriteStore.feedback="未能读取内容，请粘贴后收藏"}
+                    }
+                }
+            }
+            return !providers.isEmpty
+        }
         let providers=info.itemProviders(for:[UTType.fileURL.identifier])
         for provider in providers.prefix(8) {
             provider.loadDataRepresentation(forTypeIdentifier:UTType.fileURL.identifier) {data,error in
@@ -1366,11 +1441,12 @@ registerKeys()
 let shortcut = model.unavailable.contains(3) ? "快捷键不可用" : "⌥⌘F"
 menu.insertItem(withTitle:"展开或收起面板    " + shortcut, action:#selector(MenuActions.quickPanel), keyEquivalent:"", at:0).target = actions
 flowPanel.isOpaque = false
+flowPanel.acceptsInput = true
 flowPanel.backgroundColor = .clear
 flowPanel.hasShadow = false
 flowPanel.level = NSWindow.Level(rawValue:NSWindow.Level.mainMenu.rawValue+2)
 flowPanel.hidesOnDeactivate = false
-flowPanel.collectionBehavior = [.canJoinAllSpaces,.fullScreenAuxiliary,.stationary,.ignoresCycle]
+flowPanel.collectionBehavior = [.canJoinAllSpaces,.canJoinAllApplications,.fullScreenAuxiliary,.stationary,.ignoresCycle]
 let host = NSHostingView(rootView:Cloud(m:model))
 host.sizingOptions = []
 flowPanel.contentView = host
@@ -1382,7 +1458,7 @@ hitPanel.collectionBehavior=flowPanel.collectionBehavior
 hitPanel.level=NSWindow.Level(rawValue:flowPanel.level.rawValue+1)
 let trigger=Trigger(title:"",target:actions,action:#selector(MenuActions.hitNotch))
 trigger.isBordered=false
-trigger.registerForDraggedTypes([.fileURL])
+trigger.registerForDraggedTypes([.fileURL,.URL,.string])
 trigger.setAccessibilityLabel("流体云 · 悬停或点按展开")
 let wingHost=NSHostingView(rootView:Wing(m:model))
 wingHost.sizingOptions=[]
@@ -1391,18 +1467,20 @@ trigger.autoresizingMask=[.width,.height]
 trigger.frame=wingHost.bounds
 (trigger.cell as? NSButtonCell)?.highlightsBy=[]
 wingHost.addSubview(trigger)
-func position() {
+func positionPanel() {
     guard let screen = NSScreen.screens.first(where:{$0.safeAreaInsets.top > 0}) ?? NSScreen.screens.first else { return }
+    model.maximumWidth=min(720,screen.visibleFrame.width-64)
     model.bar = screen.safeAreaInsets.top > 0 ? screen.safeAreaInsets.top : 24
     model.gap = max(0,(screen.auxiliaryTopRightArea?.minX ?? 0)-(screen.auxiliaryTopLeftArea?.maxX ?? 0))
     hitPanel.setFrame(NSRect(x:screen.frame.midX-model.triggerWidth/2,y:screen.frame.maxY-model.bar,width:model.triggerWidth,height:model.bar),display:true)
     trigger.frame=wingHost.bounds
-    flowPanel.setFrame(NSRect(x:screen.frame.midX-200,y:screen.frame.maxY-model.bar+10-PanelGrid.canvasHeight,width:400,height:PanelGrid.canvasHeight),display:true)
+    flowPanel.setFrame(NSRect(x:screen.frame.midX-model.windowWidth/2,y:screen.frame.maxY-model.bar+10-PanelGrid.canvasHeight,width:model.windowWidth,height:PanelGrid.canvasHeight),display:true)
 }
-position()
+positionPanel()
 track()
 showPanel()
-NotificationCenter.default.addObserver(forName:NSApplication.didChangeScreenParametersNotification,object:nil,queue:.main){_ in position()}
+NotificationCenter.default.addObserver(forName:NSApplication.didChangeScreenParametersNotification,object:nil,queue:.main){_ in restoreOverlay()}
+NSWorkspace.shared.notificationCenter.addObserver(forName:NSWorkspace.activeSpaceDidChangeNotification,object:nil,queue:.main){_ in restoreOverlay()}
 for event in [NSWorkspace.didMountNotification,NSWorkspace.didUnmountNotification] {
     NSWorkspace.shared.notificationCenter.addObserver(forName:event,object:nil,queue:.main){ note in
         guard let url = note.userInfo?[NSWorkspace.volumeURLUserInfoKey] as? URL else {return}
@@ -1410,11 +1488,12 @@ for event in [NSWorkspace.didMountNotification,NSWorkspace.didUnmountNotificatio
         model.refresh()
     }
 }
-NSWorkspace.shared.notificationCenter.addObserver(forName:NSWorkspace.didWakeNotification,object:nil,queue:.main){_ in position();showPanel()}
+NSWorkspace.shared.notificationCenter.addObserver(forName:NSWorkspace.didWakeNotification,object:nil,queue:.main){_ in restoreOverlay()}
 NSWorkspace.shared.notificationCenter.addObserver(forName:NSWorkspace.didActivateApplicationNotification,object:nil,queue:.main){note in
     guard let running=note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
           let id=running.bundleIdentifier else {return}
     model.finishVisit(id)
+    restoreOverlay()
 }
 NSWorkspace.shared.notificationCenter.addObserver(forName:NSWorkspace.didLaunchApplicationNotification,object:nil,queue:.main){_ in
     noticeSources=notificationSources()
@@ -1424,6 +1503,12 @@ if model.linked && !AXIsProcessTrusted() && !UserDefaults.standard.bool(forKey:"
     AXIsProcessTrustedWithOptions(["AXTrustedCheckOptionPrompt":true] as CFDictionary)
 }
 Timer.scheduledTimer(withTimeInterval:1,repeats:true){_ in model.refresh(); updateLinks() }
+deviceWatcher.onChange={device,connected in
+    model.alert(device.name + (connected ? " · 已连接":" · 已断开"),Source(.bluetooth,device.symbol,connected ? .mint:.gray),ephemeral:true)
+}
+deviceWatcher.refresh()
+let deviceTimer=Timer(timeInterval:2,repeats:true){_ in deviceWatcher.refresh()}
+RunLoop.main.add(deviceTimer,forMode:.common)
 let trackingTimer=Timer(timeInterval:0.025,repeats:true){_ in
     track()
 }

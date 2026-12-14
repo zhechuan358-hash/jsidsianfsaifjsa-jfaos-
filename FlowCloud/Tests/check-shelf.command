@@ -8,6 +8,16 @@ trap 'rm -r "$d"' EXIT
     sed -n '/^struct Entry:Identifiable {/,/^func showTaskInfo(/{ /^func showTaskInfo(/!p; }' main.swift
     cat <<'SWIFT'
 let model=Monitor()
+let width=model.contentWidth
+model.section = .shelf
+precondition(model.contentWidth==width)
+model.section = .favorites
+precondition(model.contentWidth==width)
+model.preferredWidth=540
+model.section = .notifications
+precondition(model.contentWidth==540)
+model.section = .favorites
+precondition(model.contentWidth==540)
 func fold() {model.expanded=false;model.banner=false}
 func showTaskInfo(_ title:String,_ body:String) {}
 let directory=FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
