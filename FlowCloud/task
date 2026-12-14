@@ -1,0 +1,51 @@
+#!/bin/bash
+# Each update is a complete snapshot: title, current stage (1-based), list of stages.
+set -eu
+d=$(getconf DARWIN_USER_TEMP_DIR)
+[[ -n "$d" && -d "$d" ]] || exit 1
+umask 077
+target="${d%/}/local.flowcloud-task.txt"
+# Only a known per-thread identifier is used. No conversation text is collected.
+link=""
+if [[ ${1:-} == --open ]]; then
+    link=${2:?Expected an absolute path, HTTPS URL or Codex conversation URL}
+    shift 2
+    if [[ ${#link} -gt 2048 || $link == *[[:cntrl:]]* ]]; then exit 2; fi
+    case "$link" in
+        //* ) exit 2 ;;
+        /*|https://?*|file:///*) ;;
+        codex://threads/*) [[ $link =~ ^codex://threads/[a-fA-F0-9]{8}-[a-fA-F0-9]{4}-[a-fA-F0-9]{4}-[a-fA-F0-9]{4}-[a-fA-F0-9]{12}$ ]] || exit 2 ;;
+        *) echo "Unsupported destination" >&2; exit 2 ;;
+    esac
+elif [[ ${1:-} != done && ${CODEX_THREAD_ID:-} =~ ^[a-fA-F0-9]{8}-[a-fA-F0-9]{4}-[a-fA-F0-9]{4}-[a-fA-F0-9]{4}-[a-fA-F0-9]{12}$ ]]; then
+    link="codex://threads/$CODEX_THREAD_ID"
+fi
+case "${1:-}" in
+    clear) rm -f "$target"; exit 0 ;;
+    done) [[ -f "$target" ]] || exit 1 ;;
+    *)
+        if [[ $# -lt 3 || $# -gt 14 || ! $2 =~ ^([1-9]|1[0-2])$ ]] || (( $2 > $# - 2 )); then
+            echo 'Usage: ./task "title" 1 "step 1" "step 2" ... | ./task done | ./task clear' >&2
+            exit 2
+        fi
+        for line in "$@"; do
+            if [[ -z "$line" || "$line" == *$'\n'* || "$line" == *$'\r'* || ${#line} -gt 90 ]]; then exit 2; fi
+        done ;;
+esac
+tmp=$(mktemp "$d/.flowcloud-task.XXXXXX")
+trap 'rm -f "$tmp"' EXIT
+if [[ $1 == done ]]; then
+    if [[ -n "$link" ]]; then
+        head -n 1 "$target" >"$tmp"
+        printf 'done\n@open %s\n' "$link" >>"$tmp"
+        sed '1,2d;3{/^@open /d;}' "$target" >>"$tmp"
+    else
+        sed '2s/.*/done/' "$target" >"$tmp"
+    fi
+else
+    printf '%s\n' "$1" "$2" >"$tmp"
+    shift 2
+    if [[ -n "$link" ]]; then printf '@open %s\n' "$link" >>"$tmp"; fi
+    printf '%s\n' "$@" >>"$tmp"
+fi
+mv "$tmp" "$target"
