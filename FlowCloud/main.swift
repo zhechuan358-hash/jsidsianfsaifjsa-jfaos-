@@ -168,6 +168,10 @@ struct NotificationVisit {
 
 final class Monitor: ObservableObject {
     @Published var expanded = false
+    @Published var shelf = false
+    @Published var files: [URL] = []
+    @Published var fileFeedback = ""
+    @Published var dragTarget = false
     @Published var bar: CGFloat = 32
     @Published var gap: CGFloat = 180
     @Published var messages: [Entry] = []
@@ -207,6 +211,19 @@ final class Monitor: ObservableObject {
     var connectionLabel:String {
         if !linked {return "连接应用"}
         return trusted ? "已授权" : "待授权"
+    }
+    @discardableResult
+    func stash(_ urls:[URL]) -> Bool {
+        var added=0
+        for url in urls where url.isFileURL {
+            let file=url.standardizedFileURL
+            guard FileManager.default.fileExists(atPath:file.path), !files.contains(file) else {continue}
+            guard files.count < 8 else {break}
+            files.append(file)
+            added+=1
+        }
+        fileFeedback=added > 0 ? "已暂存 \(added) 项" : (files.count >= 8 ? "暂存已满，先移除一项" : "文件已暂存或不可访问")
+        return added > 0
     }
     var lastSnapshot:String?
     let planFile=FileManager.default.temporaryDirectory.appendingPathComponent("local.flowcloud-task.txt")
@@ -365,6 +382,23 @@ let hitPanel=IslandPanel(contentRect:.zero,styleMask:[.borderless,.nonactivating
 final class Trigger:NSButton {
     override func acceptsFirstMouse(for event:NSEvent?)->Bool {true}
     override func resetCursorRects(){addCursorRect(bounds,cursor:.pointingHand)}
+    override func draggingEntered(_ sender:NSDraggingInfo)->NSDragOperation {
+        guard !hidden, !model.busy, !dialogActive,
+              sender.draggingPasteboard.canReadObject(forClasses:[NSURL.self],options:[.urlReadingFileURLsOnly:true]) else {return []}
+        model.shelf=true
+        model.dragTarget=true
+        interaction.open(now:ProcessInfo.processInfo.systemUptime,allowance:3)
+        expand(true)
+        return .copy
+    }
+    override func draggingUpdated(_ sender:NSDraggingInfo)->NSDragOperation {model.dragTarget ? .copy:[]}
+    override func draggingExited(_ sender:NSDraggingInfo?) {model.dragTarget=false}
+    override func prepareForDragOperation(_ sender:NSDraggingInfo)->Bool {model.dragTarget}
+    override func performDragOperation(_ sender:NSDraggingInfo)->Bool {
+        model.dragTarget=false
+        let urls=sender.draggingPasteboard.readObjects(forClasses:[NSURL.self],options:[.urlReadingFileURLsOnly:true]) as? [URL] ?? []
+        return model.stash(urls)
+    }
 }
 var hidden = false
 // Hover timing uses a monotonic clock and no delayed callbacks.
@@ -416,6 +450,7 @@ func expand(_ show: Bool) {
     if !show {flowPanel.ignoresMouseEvents=true}
 }
 func fold() {
+    model.dragTarget=false
     interaction.dismiss()
     expand(false)
 }
@@ -429,7 +464,7 @@ func track() {
     let overPreview=model.banner && x<177 && y>=r.height+8 && y<=r.height+68
     flowPanel.ignoresMouseEvents = !overPreview && !(overCard && y>=r.height+8) && !(overTrigger && y<=r.height)
     if overPreview { model.until=max(model.until,Date().addingTimeInterval(2)) }
-    switch interaction.update(now:ProcessInfo.processInfo.systemUptime,trigger:overTrigger,card:overCard,expanded:model.expanded,dragging:NSEvent.pressedMouseButtons != 0) {
+    switch interaction.update(now:ProcessInfo.processInfo.systemUptime,trigger:overTrigger,card:overCard || model.dragTarget,expanded:model.expanded,dragging:NSEvent.pressedMouseButtons != 0) {
     case .show: expand(true)
     case .hide: expand(false)
     case .none: break
@@ -631,6 +666,7 @@ private enum PanelGrid {
     static let slot:CGFloat = 28
     static let gap:CGFloat = 6
     static let trailing:CGFloat = 10
+    static let canvasHeight:CGFloat = 520
 }
 struct JumpRow<Content:View>:View {
     let source:Source
@@ -888,14 +924,16 @@ struct Wing:View {
                 } else if m.chat {SourceIcon(source:.chat,size:21)}
                 else if m.fraction != nil {SourceIcon(source:m.activeSource,size:20)}
                 else if m.banner, let latest=m.preview {SourceIcon(source:latest.source,size:20)}
-                else {
+                else if !m.files.isEmpty {
+                    Image(systemName:"tray.full.fill").font(.system(size:13,weight:.medium)).foregroundStyle(.mint)
+                } else {
                     Image(systemName:m.messages.isEmpty ? "bell.fill":"bell.badge.fill")
                         .symbolRenderingMode(.palette).foregroundStyle(m.messages.isEmpty ? Color.white.opacity(0.76):Color.mint,.white)
                         .font(.system(size:12,weight:.medium))
                 }
             }.frame(width:44)
             Color.clear.frame(width:m.gap)
-            Text(m.showingAppNotice && (m.banner || m.expanded) ? m.power : (m.plan?.countLabel ?? (m.fraction == nil ? m.power : m.detail)))
+            Text(m.showingAppNotice && (m.banner || m.expanded) ? m.power : (m.plan?.countLabel ?? (m.fraction == nil ? (m.files.isEmpty ? m.power : "\(m.files.count) 项") : m.detail)))
                 .font(.system(size:11,weight:.medium,design:.rounded)).monospacedDigit()
                 .foregroundStyle(m.plugged || m.hasActivity ? Color.mint:Color.white)
                 .frame(width:44)
@@ -936,12 +974,8 @@ struct Cloud:View {
     @ObservedObject var m:Monitor
     @Environment(\.accessibilityReduceMotion) var reduce
     @Environment(\.accessibilityReduceTransparency) var solid
-    var slide:AnyTransition {
-        reduce ? .opacity : .modifier(
-            active:NotchSlide(progress:0,collapsedWidth:m.gap),
-            identity:NotchSlide(progress:1,collapsedWidth:m.gap)
-        )
-    }
+    @State private var expandedHeight:CGFloat=132
+    var motion:Animation {reduce ? .easeOut(duration:0.14):.spring(response:0.44,dampingFraction:0.88,blendDuration:0.12)}
     func shortcut(_ label:String,_ symbol:String,_ key:String,_ perform:@escaping ()->Void)->some View {
         Button(action:perform) {
             HStack(spacing:PanelGrid.gap) {
@@ -965,10 +999,10 @@ struct Cloud:View {
     }
     var heading:some View {
         HStack(spacing:PanelGrid.gap) {
-            Image(systemName:m.visibleMessages.isEmpty ? (m.hasActivity ? "list.bullet":"bell"):"bell.fill")
+            Image(systemName:m.shelf ? "tray" : (m.visibleMessages.isEmpty ? (m.hasActivity ? "list.bullet":"bell"):"bell.fill"))
                 .font(.system(size:14,weight:.medium)).foregroundStyle(m.visibleMessages.isEmpty ? .white.opacity(0.72):Color.mint).frame(width:PanelGrid.slot)
-            Text(m.visibleMessages.isEmpty ? (m.hasActivity ? "任务进度":"暂无新通知"):(m.visibleMessages.first?.source.name ?? "通知")).font(.system(size:14,weight:.semibold))
-            if !m.visibleMessages.isEmpty {
+            Text(m.shelf ? "文件暂存" : (m.visibleMessages.isEmpty ? (m.hasActivity ? "任务进度":"暂无新通知"):(m.visibleMessages.first?.source.name ?? "通知"))).font(.system(size:14,weight:.semibold))
+            if !m.shelf && !m.visibleMessages.isEmpty {
                 Text(String(m.visibleMessages.count)).font(.caption).foregroundStyle(.secondary)
                 Button("清空"){m.clearVisibleNotifications()}.buttonStyle(.plain).font(.caption).foregroundStyle(.secondary)
                 if let next=m.messages.first(where:{$0.source.group != m.visibleMessages.first?.source.group}) {
@@ -1049,18 +1083,101 @@ struct Cloud:View {
             }.help("退出流体云")
         }.font(.system(size:12,weight:.medium)).foregroundStyle(.white.opacity(0.76)).buttonStyle(QuietButton()).padding(.leading,PanelGrid.inset).padding(.trailing,PanelGrid.trailing)
     }
+    var sections:some View {
+        HStack(spacing:4) {
+            section("通知","bell",selected:!m.shelf){m.shelf=false}
+            section("暂存","tray",selected:m.shelf){m.shelf=true}
+            Spacer(minLength:0)
+            if m.shelf && !m.files.isEmpty {
+                Button("清空暂存"){m.files.removeAll();m.fileFeedback=""}
+                    .font(.system(size:11)).foregroundStyle(.white.opacity(0.56)).buttonStyle(.plain)
+                    .help("只移除暂存引用，保留原文件")
+            }
+        }.padding(.horizontal,PanelGrid.inset)
+    }
+    func section(_ title:String,_ symbol:String,selected:Bool,action:@escaping ()->Void)->some View {
+        Button(action:action) {
+            HStack(spacing:5) {
+                Image(systemName:symbol)
+                Text(title)
+                if symbol == "tray" && !m.files.isEmpty {Text(String(m.files.count)).monospacedDigit()}
+            }.font(.system(size:11,weight:.medium)).padding(.horizontal,12).frame(height:28)
+                .foregroundStyle(selected ? Color.mint : Color.white.opacity(0.56))
+                .background(.white.opacity(selected ? 0.10:0),in:Capsule())
+                .contentShape(Capsule())
+        }.buttonStyle(QuietButton()).accessibilityAddTraits(selected ? .isSelected:[])
+    }
+    var shelfContent:some View {
+        VStack(spacing:8) {
+            if m.files.isEmpty {
+                VStack(spacing:7) {
+                    Image(systemName:m.dragTarget ? "tray.and.arrow.down.fill":"tray.and.arrow.down")
+                        .font(.system(size:26,weight:.light)).foregroundStyle(.mint)
+                        .symbolEffect(.bounce,value:m.dragTarget && !reduce)
+                    Text(m.dragTarget ? "松手，暂存到这里":"把文件拖到云上")
+                        .font(.system(size:13,weight:.medium))
+                    Text("图片、文件夹都可以 · 用时拖出去")
+                        .font(.system(size:11)).foregroundStyle(.white.opacity(0.52))
+                }.frame(maxWidth:.infinity).frame(height:102)
+            } else {
+                ScrollView {
+                    LazyVGrid(columns:[GridItem(.flexible(),spacing:6),GridItem(.flexible(),spacing:6)],spacing:6) {
+                        ForEach(m.files,id:\.self) {url in
+                            Button {Source(.file(url),"doc").open(url.lastPathComponent)} label:{
+                                HStack(spacing:8) {
+                                    Image(nsImage:NSWorkspace.shared.icon(forFile:url.path)).resizable().frame(width:26,height:26)
+                                    VStack(alignment:.leading,spacing:3) {
+                                        Text(url.lastPathComponent).font(.system(size:11,weight:.medium)).lineLimit(1).truncationMode(.middle)
+                                        Text("拖出使用").font(.system(size:10)).foregroundStyle(.white.opacity(0.48))
+                                    }
+                                    Spacer(minLength:0)
+                                }.padding(.horizontal,9).frame(height:50).frame(maxWidth:.infinity,alignment:.leading)
+                                    .background(.white.opacity(0.07),in:RoundedRectangle(cornerRadius:12,style:.continuous))
+                                    .contentShape(RoundedRectangle(cornerRadius:12))
+                            }.buttonStyle(QuietButton())
+                                .onDrag {
+                                    let provider=NSItemProvider()
+                                    provider.registerDataRepresentation(forTypeIdentifier:UTType.fileURL.identifier,visibility:.all) {complete in
+                                        complete(url.dataRepresentation,nil)
+                                        return nil
+                                    }
+                                    return provider
+                                }
+                                .contextMenu {
+                                    Button("在访达中显示"){NSWorkspace.shared.activateFileViewerSelecting([url])}
+                                    Button("移除暂存"){m.files.removeAll{$0==url};m.fileFeedback=""}
+                                }
+                                .help(url.lastPathComponent+" · 拖出使用，右键移除")
+                        }
+                    }
+                }.frame(height:CGFloat(min(2,(m.files.count+1)/2))*56-6).scrollBounceBehavior(.basedOnSize)
+            }
+            HStack {
+                Text(m.fileFeedback.isEmpty ? "只暂存引用，原文件保持原位":m.fileFeedback).lineLimit(1)
+                Spacer(minLength:4)
+                if !m.files.isEmpty {Text("\(m.files.count)/8").monospacedDigit()}
+            }.font(.system(size:10)).foregroundStyle(.white.opacity(0.48))
+        }.padding(10)
+            .background(RoundedRectangle(cornerRadius:18,style:.continuous).fill(.mint.opacity(m.dragTarget ? 0.10:0.025)))
+            .overlay(RoundedRectangle(cornerRadius:18,style:.continuous).strokeBorder(.mint.opacity(m.dragTarget ? 0.65:0.12),style:StrokeStyle(lineWidth:1,dash:m.files.isEmpty ? [4,4]:[])))
+            .animation(motion,value:m.dragTarget)
+    }
     var content:some View {
         VStack(spacing:10) {
             heading
-            if !m.showingAppNotice && (m.linked || m.hasActivity) { activity }
-            if !m.visibleMessages.isEmpty {
-                ScrollView {
-                    VStack(spacing:0) {
-                        ForEach(m.visibleMessages){entry in
-                            row(entry).frame(height:44)
-                        }
-                    }.padding(.leading,PanelGrid.inset).padding(.trailing,PanelGrid.trailing)
-                }.frame(height:CGFloat(min(m.showingAppNotice ? 3 : (m.plan != nil ? 1 : (m.hasActivity ? 2:3)),m.visibleMessages.count))*44).scrollBounceBehavior(.basedOnSize)
+            sections
+            if m.shelf {shelfContent}
+            else {
+                if !m.showingAppNotice && (m.linked || m.hasActivity) { activity }
+                if !m.visibleMessages.isEmpty {
+                    ScrollView {
+                        VStack(spacing:0) {
+                            ForEach(m.visibleMessages){entry in
+                                row(entry).frame(height:44)
+                            }
+                        }.padding(.leading,PanelGrid.inset).padding(.trailing,PanelGrid.trailing)
+                    }.frame(height:CGFloat(min(m.showingAppNotice ? 3 : (m.plan != nil ? 1 : (m.hasActivity ? 2:3)),m.visibleMessages.count))*44).scrollBounceBehavior(.basedOnSize)
+                }
             }
             HStack(spacing:8) {
                 shortcut("截图","viewfinder",m.unavailable.contains(1) ? "":"⌥⌘S"){capture(false)}
@@ -1068,34 +1185,51 @@ struct Cloud:View {
             }
             footer
         }.padding(.horizontal,15).padding(.top,14).padding(.bottom,10)
-        .animation(reduce ? nil : .smooth(duration:0.22),value:m.messages.count)
-        .animation(reduce ? nil : .smooth(duration:0.22),value:m.hasActivity)
+        .animation(motion,value:m.messages.count)
+        .animation(motion,value:m.hasActivity)
+        .animation(reduce ? .easeOut(duration:0.12):.smooth(duration:0.18),value:m.shelf)
+        .animation(motion,value:m.files.count)
     }
     var body:some View {
         ZStack(alignment:.top) {
             Color.clear
-            if m.expanded || m.banner {
-                Group {
-                    if m.expanded {content}
-                    else if let e=m.preview {row(e).padding(.leading,15+PanelGrid.inset).padding(.trailing,15+PanelGrid.trailing).frame(height:60)}
-                }.frame(width:354)
+            // One surface stays alive through banner, expansion and rapid reversals.
+            ZStack(alignment:.top) {
+                content.fixedSize(horizontal:false,vertical:true)
+                    .onGeometryChange(for:CGFloat.self){$0.size.height} action:{expandedHeight=$0}
+                    .opacity(m.expanded ? 1:0)
+                    .blur(radius:reduce || m.expanded ? 0:3)
+                    .offset(y:reduce || m.expanded ? 0:6)
+                    .allowsHitTesting(m.expanded)
+                    .accessibilityHidden(!m.expanded)
+                if let e=m.preview {
+                    row(e).padding(.leading,15+PanelGrid.inset).padding(.trailing,15+PanelGrid.trailing).frame(height:60)
+                        .opacity(m.expanded ? 0:1).allowsHitTesting(!m.expanded && m.banner)
+                        .accessibilityHidden(m.expanded || !m.banner)
+                }
+            }.frame(width:354,height:m.expanded ? expandedHeight:60,alignment:.top)
                 .background(Color.black.opacity(solid ? 0.97:0.26),in:RoundedRectangle(cornerRadius:25,style:.continuous))
                 .glassEffect(.regular,in:.rect(cornerRadius:25))
+                .overlay(RoundedRectangle(cornerRadius:25,style:.continuous).strokeBorder(.white.opacity(0.10),lineWidth:0.5))
+                .clipShape(RoundedRectangle(cornerRadius:25,style:.continuous))
                 .shadow(color:.black.opacity(0.20),radius:9,y:4)
                 .onGeometryChange(for:CGFloat.self){$0.size.height} action:{m.surfaceHeight=$0}
-                .transition(slide)
-            }
+                .onDrop(of:[UTType.fileURL.identifier],delegate:FileDrop(m:m))
+                .modifier(NotchSlide(progress:reduce ? 1:(m.expanded || m.banner ? 1:0),collapsedWidth:m.gap))
+                .opacity(m.expanded || m.banner ? 1:0)
+                .allowsHitTesting(m.expanded || m.banner)
+                .accessibilityHidden(!m.expanded && !m.banner)
         }
 
         .padding(.top,8)
         .clipped()
-        .animation(reduce ? .easeOut(duration:0.14):((m.expanded || m.banner)
-            ? .timingCurve(0.2,0.82,0.26,1,duration:0.42)
-            : .timingCurve(0.48,0,0.76,0.36,duration:0.29)),value:m.expanded || m.banner)
+        .animation(motion,value:m.expanded)
+        .animation(motion,value:m.banner)
+        .animation(motion,value:expandedHeight)
         .environment(\.colorScheme,.dark)
         .foregroundStyle(.white)
         .padding(.top,10)
-        .frame(width:400,height:420,alignment:.top)
+        .frame(width:400,height:PanelGrid.canvasHeight,alignment:.top)
         .overlay(alignment:.top) {
             if !m.expanded {
                 Button { actions.clicked() } label: {
@@ -1104,6 +1238,35 @@ struct Cloud:View {
                  .accessibilityValue(m.plan.map { $0.title+" "+$0.countLabel+" "+$0.steps[$0.current] } ?? (m.chat ? "ChatGPT 正在处理" : "通知，电量 "+m.power))
             }
         }
+    }
+}
+
+struct FileDrop:DropDelegate {
+    let m:Monitor
+    func validateDrop(info:DropInfo)->Bool {info.hasItemsConforming(to:[UTType.fileURL.identifier]) && !m.busy && !dialogActive}
+    func dropEntered(info:DropInfo) {
+        m.shelf=true
+        m.dragTarget=true
+        interaction.open(now:ProcessInfo.processInfo.systemUptime,allowance:3)
+        expand(true)
+    }
+    func dropExited(info:DropInfo) {m.dragTarget=false}
+    func dropUpdated(info:DropInfo)->DropProposal? {DropProposal(operation:.copy)}
+    func performDrop(info:DropInfo)->Bool {
+        m.dragTarget=false
+        let providers=info.itemProviders(for:[UTType.fileURL.identifier])
+        for provider in providers.prefix(8) {
+            provider.loadDataRepresentation(forTypeIdentifier:UTType.fileURL.identifier) {data,error in
+                DispatchQueue.main.async {
+                    guard let data,let url=URL(dataRepresentation:data,relativeTo:nil),url.isFileURL else {
+                        m.fileFeedback="未能读取文件，请重新拖入"
+                        return
+                    }
+                    m.stash([url])
+                }
+            }
+        }
+        return !providers.isEmpty
     }
 }
 final class MenuActions: NSObject {
@@ -1219,6 +1382,7 @@ hitPanel.collectionBehavior=flowPanel.collectionBehavior
 hitPanel.level=NSWindow.Level(rawValue:flowPanel.level.rawValue+1)
 let trigger=Trigger(title:"",target:actions,action:#selector(MenuActions.hitNotch))
 trigger.isBordered=false
+trigger.registerForDraggedTypes([.fileURL])
 trigger.setAccessibilityLabel("流体云 · 悬停或点按展开")
 let wingHost=NSHostingView(rootView:Wing(m:model))
 wingHost.sizingOptions=[]
@@ -1233,7 +1397,7 @@ func position() {
     model.gap = max(0,(screen.auxiliaryTopRightArea?.minX ?? 0)-(screen.auxiliaryTopLeftArea?.maxX ?? 0))
     hitPanel.setFrame(NSRect(x:screen.frame.midX-model.triggerWidth/2,y:screen.frame.maxY-model.bar,width:model.triggerWidth,height:model.bar),display:true)
     trigger.frame=wingHost.bounds
-    flowPanel.setFrame(NSRect(x:screen.frame.midX-200,y:screen.frame.maxY-model.bar+10-420,width:400,height:420),display:true)
+    flowPanel.setFrame(NSRect(x:screen.frame.midX-200,y:screen.frame.maxY-model.bar+10-PanelGrid.canvasHeight,width:400,height:PanelGrid.canvasHeight),display:true)
 }
 position()
 track()
