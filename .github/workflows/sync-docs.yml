@@ -1,0 +1,70 @@
+name: 功能文档自动更新
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'FlowCloud/**'
+      - 'docs/templates/**'
+      - 'scripts/**'
+      - '.github/workflows/sync-docs.yml'
+  pull_request:
+    paths:
+      - 'FlowCloud/**'
+      - 'docs/templates/**'
+      - 'scripts/**'
+      - '.github/workflows/sync-docs.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: docs-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  check:
+    name: 校验文档生成
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: python3 -m unittest discover -s scripts/tests -v
+      - run: python3 scripts/sync_docs.py && python3 scripts/sync_docs.py --check
+      - name: 查看生成差异
+        run: git diff --stat -- README.md docs/功能说明.md docs/安装指南.md
+
+  sync:
+    name: 同步 GitHub 首页与说明
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    needs: check
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: 生成并提交文档
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 scripts/sync_docs.py
+          python3 scripts/sync_docs.py --check
+          git add -- README.md docs/功能说明.md docs/安装指南.md
+          if git diff --cached --quiet; then
+            exit 0
+          fi
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git commit -m 'docs: sync functionality and installation from source'
+          git push origin HEAD:main

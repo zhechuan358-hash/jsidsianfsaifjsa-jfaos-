@@ -1,0 +1,70 @@
+# 流体云 FlowCloud
+
+流体云是一个运行在 macOS 顶部的原生效率工具，把任务进度、消息提醒、文件暂存、网页收藏、图片灵感和文件转换放到同一个可展开的浮窗里。核心是及时展示真实任务状态，并让通知与对应任务、应用或文件直接关联。
+
+项目使用 Swift / SwiftUI / AppKit，要求 **macOS {{ min_macos }} 或以上**。它需要安装到本机运行。
+
+## 文档
+
+- [详细功能说明](docs/功能说明.md)：功能入口、操作流程、支持格式、数据保存与当前能力边界。
+- [安装、更新与卸载指南](docs/安装指南.md)：智能体安装指令、系统依赖、权限设置、浏览器扩展和故障处理。
+- [通知与任务接入](FlowCloud/通知接入说明.md)：第三方通知、自动任务读取和脚本上报。
+- [浏览器扩展说明](FlowCloud/BrowserExtension/使用说明.md)：Chrome / Edge 网页和图片收集。
+- [智能体工作约定](AGENTS.md)：安装流程和随源码改动同步维护文档的规则。
+
+**功能说明随代码改动自动更新。** 向 `main` 推送相关源码后，GitHub Actions 会读取支持格式、默认参数、依赖及可选模块，更新本页和详细文档。新增交互流程由智能体同步维护模板；具体机制见[自动更新说明](docs/自动更新说明.md)。
+
+[查看自动更新运行结果](https://github.com/zhechuan358-hash/jsidsianfsaifjsa-jfaos-/actions/workflows/sync-docs.yml)
+
+## 把链接发给智能体安装
+
+仓库地址：
+
+```text
+https://github.com/zhechuan358-hash/jsidsianfsaifjsa-jfaos-
+```
+
+把下面这段话和链接一起发给可以操作本机终端、访问仓库的智能体：
+
+```text
+请把这个仓库里的流体云安装到我的 Mac：
+https://github.com/zhechuan358-hash/jsidsianfsaifjsa-jfaos-
+
+先阅读根目录 README.md、AGENTS.md 和 docs/安装指南.md。
+检查 macOS、Xcode Command Line Tools 和 /usr/bin/python3，按文档安装依赖、
+构建源码并安装到 ~/Applications/FlowCloud.app，启动后验证实际运行路径。
+如果已有流体云，先检查本地改动，退出旧应用并保留旧版和用户数据。
+系统授权或浏览器扩展启用需要我操作时，带我完成对应步骤。
+最后告诉我安装的分支和提交、运行路径、已验证功能及尚未完成的授权。
+```
+
+安装可由智能体完成，但它必须具备本机操作能力。辅助功能、蓝牙、自动化、屏幕录制及浏览器扩展的确认受系统或浏览器管理，需要用户参与。只发送一个裸链接不一定能让智能体判断出安装意图，建议附上“按仓库文档安装流体云”。
+
+**链接只能安装已经推送到仓库的代码。** 本地未提交、未推送的功能和文档不会自动出现在其他电脑上。
+
+## 源码快速安装
+
+首次安装、目标目录不存在且开发工具已就绪时：
+
+```bash
+mkdir -p "$HOME/Developer"
+git clone https://github.com/zhechuan358-hash/jsidsianfsaifjsa-jfaos-.git "$HOME/Developer/FlowCloud"
+cd "$HOME/Developer/FlowCloud/FlowCloud"
+bash OfficeConversion/prepare.command
+BUILD_ONLY=1 bash build.command
+bash "安装网页收藏.command"
+```
+
+安装前退出已运行的 FlowCloud。已有安装、系统依赖缺失及完整 Office 转换配置，请按[安装指南](docs/安装指南.md)处理。安装脚本会启动应用并注册 Chrome / Edge 本机通道；浏览器扩展仍需用户手动加载。
+
+
+## 完整功能说明
+
+{{ full_features }}
+
+<details>
+<summary>完整安装、更新与卸载指南（点击展开）</summary>
+
+{{ full_installation }}
+
+</details>
