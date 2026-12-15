@@ -20,10 +20,14 @@ private struct ThinScrollBar: ViewModifier {
     @State private var position = ScrollPosition(edge: .top)
     @State private var dragStart: CGFloat?
     @State private var hovering = false
+    @State private var overContent = false
+    @State private var scrolling = false
     func body(content: Content) -> some View {
         content
-            .scrollIndicators(.hidden)
+            .scrollIndicators(.never)
             .scrollPosition($position)
+            .onHover { overContent = $0 }
+            .onScrollPhaseChange { _, phase in scrolling = phase != .idle }
             .onScrollGeometryChange(for: ScrollMetrics.self) { geometry in
                 ScrollMetrics(viewport: geometry.containerSize.height,
                               content: geometry.contentSize.height + geometry.contentInsets.top + geometry.contentInsets.bottom,
@@ -35,14 +39,19 @@ private struct ThinScrollBar: ViewModifier {
                         .frame(width: 3, height: metrics.thumbHeight)
                         .frame(width: 12)
                         .contentShape(Rectangle())
-                        .offset(y: metrics.thumbOffset)
+                        .opacity(overContent || hovering || scrolling || dragStart != nil ? 1 : 0)
+                        .offset(x: 12, y: metrics.thumbOffset)
                         .onHover { hovering = $0 }
                         .gesture(DragGesture(minimumDistance: 1).onChanged { value in
                             if dragStart == nil { dragStart = metrics.offset }
                             position.scrollTo(y: metrics.offset(start: dragStart ?? metrics.offset, translation: value.translation.height))
                         }.onEnded { _ in dragStart = nil })
+                        .animation(.easeOut(duration: 0.18), value: overContent || hovering || scrolling || dragStart != nil)
                         .accessibilityHidden(true)
                 }
+            }
+            .onChange(of: metrics.scrollable) {
+                if !metrics.scrollable { dragStart = nil; hovering = false; scrolling = false }
             }
     }
 }

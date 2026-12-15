@@ -7,9 +7,11 @@ mkdir -p "$dir/MacOS"
 mkdir -p "$dir/Resources"
 conversion_modules="$HOME/Library/Application Support/FlowCloud/ConversionPython"
 [[ -d "$conversion_modules/pdf2docx" ]] || { echo "请先运行：bash OfficeConversion/prepare.command"; exit 1; }
+[[ -d "$conversion_modules/PIL" ]] || { echo "请先运行：bash OfficeConversion/prepare.command"; exit 1; }
 ditto "$conversion_modules" "$dir/Resources/ConversionPython"
 cp OfficeConversion/worker.py "$dir/Resources/OfficeConversion.py"
-swiftc -module-cache-path "/tmp/flowModules" -O main.swift ConversionEngine.swift Conversion.swift Favorites.swift Aesthetics.swift DropWell.swift PanelTheme.swift TaskReports.swift BrowserCapture.swift BrowserInbox.swift LiquidSurface.swift DeviceConnections.swift DevicePresentation.swift ActivityGlyph.swift ThinScrollBar.swift FluidTabs.swift HoverContext.swift LiveActivities.swift -o "$dir/MacOS/FlowCloud"
+cp OfficeConversion/compress.py "$dir/Resources/Compression.py"
+swiftc -module-cache-path "/tmp/flowModules" -O main.swift ScreenRecorder.swift ConversionEngine.swift CompressionEngine.swift Conversion.swift DownloadShelf.swift Favorites.swift Aesthetics.swift DropWell.swift PanelTheme.swift TaskReports.swift ClientTasks.swift BrowserCapture.swift BrowserInbox.swift LiquidSurface.swift DeviceConnections.swift DevicePresentation.swift ActivityGlyph.swift ThinScrollBar.swift FluidTabs.swift HoverContext.swift LiveActivities.swift -o "$dir/MacOS/FlowCloud"
 swiftc -module-cache-path "/tmp/flowModules" -O BrowserCapture.swift BrowserHost/main.swift -o "$dir/Resources/FlowCloudBrowserHost"
 cat > "$dir/Info.plist" <<'END'
 <plist version="1.0"><dict>

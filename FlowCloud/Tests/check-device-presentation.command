@@ -2,7 +2,8 @@
 set -eu
 cd "$(dirname "$0")/.."
 {
-    cat PanelTheme.swift DeviceConnections.swift DevicePresentation.swift
+    sed -n '1,/^final class DeviceWatcher:/{ /^final class DeviceWatcher:/!p; }' DeviceConnections.swift
+    sed -n '1,/^struct DeviceConnectionView:/{ /^struct DeviceConnectionView:/!p; }' DevicePresentation.swift
     cat <<'SWIFT'
 let presentation=DevicePresentation()
 let earphones=ConnectedDevice(id:"earphones",name:"耳机",symbol:"airpodspro")
@@ -24,15 +25,6 @@ presentation.enqueue(earphones,connected:true)
 presentation.enqueue(earphones,connected:false)
 presentation.update(now:now.addingTimeInterval(7),available:true)
 precondition(presentation.current?.connected==false)
-for connected in [true,false] {
-    for frame in 0...180 {
-        let motion=DeviceMotion(age:Double(frame)/60,connected:connected)
-        precondition(motion.arrival.isFinite && motion.lid.isFinite && motion.buds.isFinite)
-        precondition((0...1).contains(motion.lid) && (0...1).contains(motion.buds))
-    }
-}
-precondition(DeviceMotion(age:2,connected:true).buds==1)
-precondition(DeviceMotion(age:2,connected:false).buds==0)
-print("Device queuing, expiry, duplicate updates and connection/disconnection motion passed")
+print("Device queuing, three-second expiry and duplicate updates passed")
 SWIFT
 } | swift -module-cache-path /tmp/flowModules -

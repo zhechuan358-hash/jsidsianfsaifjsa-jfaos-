@@ -12,8 +12,8 @@ async function save(capture) {
 async function badge(tabId, result) {
   if (tabId == null) return;
   await chrome.action.setBadgeBackgroundColor({ tabId, color: result.ok ? "#237e6d" : "#b44747" });
-  await chrome.action.setBadgeText({ tabId, text: result.ok ? "✓" : "!" });
-  await chrome.action.setTitle({ tabId, title: result.ok ? "已收藏到流体云" : result.error });
+  await chrome.action.setBadgeText({ tabId, text: result.ok ? (result.pending ? "…" : "✓") : "!" });
+  await chrome.action.setTitle({ tabId, title: result.ok ? (result.pending ? "正在获取原图，请在审美查看进度" : "已收藏到流体云") : result.error });
   setTimeout(() => { chrome.action.setBadgeText({ tabId, text: "" }).catch(() => {}); }, 3000);
 }
 chrome.action.onClicked.addListener(async (tab) => {
@@ -37,8 +37,13 @@ chrome.runtime.onMessage.addListener((message, sender, reply) => {
   if (message?.type === 'image-favorite') {
     if (!imageSite || message.capture?.kind !== 'image' || !web(message.capture.image)) return;
   } else if (message?.type !== 'site-favorite' || site.hostname !== 'www.xiaohongshu.com') return;
-  if (message.capture?.url !== sender.url) { reply({ ok: false, error: "页面已切换，请重试" }); return; }
-  save(message.capture).then(reply);
+  const imageFromGrid = message.type === 'image-favorite' && message.pageURL === sender.url && web(message.capture?.url) &&
+    new URL(message.capture.url).hostname.replace(/^www\./, '') === site.hostname.replace(/^www\./, '') && /^\/(pin|pins)\/\d+/.test(new URL(message.capture.url).pathname);
+  if (message.capture?.url !== sender.url && !imageFromGrid) { reply({ ok: false, error: "页面已切换，请重试" }); return; }
+  save(message.capture).then(result => {
+    if (message.type === 'image-favorite' && !result.ok) badge(sender.tab.id, result).catch(() => {});
+    reply(result);
+  });
   return true;
 });
 chrome.runtime.onInstalled?.addListener(() => {

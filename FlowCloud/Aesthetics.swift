@@ -10,9 +10,75 @@ struct Aesthetic: Identifiable, Codable {
     var image: URL?
     var localName: String?
     var error = ""
+    var previewRevision:UUID?
 }
 
 enum ImageCollection {
+    private static let previews: NSCache<NSURL, NSImage> = {
+        let cache=NSCache<NSURL,NSImage>();cache.countLimit=80;cache.totalCostLimit=32*1024*1024
+        return cache
+    }()
+    static func isImageURL(_ url:URL)->Bool {
+        let host=url.host?.lowercased() ?? ""
+        return ["jpg","jpeg","png","webp","gif","heic","avif","tif","tiff","bmp"].contains(url.pathExtension.lowercased()) ||
+            (["pinimg.com","huabanimg.com","huaban.com"].contains{host==$0 || host.hasSuffix("."+$0)} &&
+             (host.contains("pinimg") || host.contains("hbimg") || host.contains("huabanimg")) && url.path.count>1)
+    }
+    static func isImagePage(_ url:URL)->Bool {
+        let host=url.host?.lowercased() ?? ""
+        return ((host=="pinterest.com" || host.hasSuffix(".pinterest.com")) && url.path.hasPrefix("/pin/")) ||
+            ((host=="huaban.com" || host=="www.huaban.com") && url.path.hasPrefix("/pins/"))
+    }
+    static func droppedImage(_ html:String)->URL? {
+        guard html.utf8.count<=2_097_152,let tag=FavoriteParser.captures(#"(<img\s[^>]*>)"#,html).first?.first else {return nil}
+        for attribute in ["src","data-src"] {
+            if let raw=FavoriteParser.captures(#"\s"#+attribute+#"\s*=\s*["']([^"']+)["']"#,tag).first?.first,
+               let url=FavoriteParser.webURL(FavoriteParser.clean(raw)) {return url}
+        }
+        return nil
+    }
+    // Match the requested pin before inspecting images, so avatars and related pins cannot win.
+    static func pinImage(_ html:String,url:URL)->URL? {
+        guard isImagePage(url),let pinID=url.pathComponents.dropFirst().dropFirst().first else {return nil}
+        let scripts=FavoriteParser.captures(#"<script[^>]*>(.*?)</script>"#,html).compactMap(\.first)
+        func image(_ node:[String:Any])->URL? {
+            if let images=node["images"] as? [String:Any] {
+                for size in ["orig","original","originals","736x","564x"] {
+                    if let image=images[size] as? [String:Any],let raw=image["url"] as? String,let url=FavoriteParser.webURL(raw) {return url}
+                }
+            }
+            if let file=node["file"] as? [String:Any] {
+                if let raw=file["url"] as? String,let url=FavoriteParser.webURL(raw) {return url}
+                if let key=file["key"] as? String,!key.isEmpty,key.count<=160,
+                   key.allSatisfy({$0.isASCII && ($0.isLetter || $0.isNumber || $0=="-" || $0=="_")}) {
+                    return FavoriteParser.webURL("https://gd-hbimg.huaban.com/"+key)
+                }
+            }
+            return nil
+        }
+        func find(_ value:Any,depth:Int=0)->URL? {
+            guard depth<24 else {return nil}
+            if let node=value as? [String:Any] {
+                let id=(node["pin_id"] ?? node["id"]).map{String(describing:$0)}
+                if id==pinID,let url=image(node) {return url}
+                if let pin=node[pinID] as? [String:Any],let url=image(pin) {return url}
+                for key in node.keys.sorted() {if let value=node[key],let url=find(value,depth:depth+1) {return url}}
+            } else if let values=value as? [Any] {
+                for value in values {if let url=find(value,depth:depth+1) {return url}}
+            }
+            return nil
+        }
+        for script in scripts {
+            let text=script.trimmingCharacters(in:.whitespacesAndNewlines)
+            let json:String
+            if text.hasPrefix("{") {json=text}
+            else if let start=text.firstIndex(of:"{"),let end=text.lastIndex(of:"}") {json=String(text[start...end])}
+            else {continue}
+            guard let data=json.data(using:.utf8),let root=try? JSONSerialization.jsonObject(with:data) else {continue}
+            if let image=find(root) {return image}
+        }
+        return nil
+    }
     static func validated(_ data:Data) throws -> UTType {
         guard !data.isEmpty,data.count<=16_777_216,
               let source=CGImageSourceCreateWithData(data as CFData,nil),CGImageSourceGetStatus(source) == .statusComplete,
@@ -25,10 +91,15 @@ enum ImageCollection {
         return type
     }
     static func thumbnail(_ url:URL)->NSImage? {
+        if let cached=previews.object(forKey:url as NSURL) {return cached}
         guard let source=CGImageSourceCreateWithURL(url as CFURL,nil),
               let image=CGImageSourceCreateThumbnailAtIndex(source,0,[kCGImageSourceCreateThumbnailFromImageAlways:true,kCGImageSourceThumbnailMaxPixelSize:480,kCGImageSourceCreateThumbnailWithTransform:true] as CFDictionary) else {return nil}
-        return NSImage(cgImage:image,size:NSSize(width:image.width,height:image.height))
+        let preview=NSImage(cgImage:image,size:NSSize(width:image.width,height:image.height))
+        previews.setObject(preview,forKey:url as NSURL,cost:image.bytesPerRow*image.height)
+        return preview
     }
+    static func cachedThumbnail(_ url:URL)->NSImage? {previews.object(forKey:url as NSURL)}
+    static func invalidate(_ url:URL) {previews.removeObject(forKey:url as NSURL)}
     static func fetch(_ url: URL, source: URL) async throws -> Data {
         var request=URLRequest(url:url,timeoutInterval:15)
         request.setValue(source.absoluteString,forHTTPHeaderField:"Referer")
@@ -50,13 +121,26 @@ enum ImageCollection {
     }
 }
 
+struct AestheticGroup:Identifiable,Codable,Equatable {
+    let id:UUID
+    var name:String
+}
+struct AestheticGrouping:Codable,Equatable {
+    var groups=[AestheticGroup]()
+    var assignments=[String:UUID]()
+    func group(for id:UUID)->UUID? {assignments[id.uuidString]}
+}
+
 @MainActor final class AestheticStore: ObservableObject {
     @Published private(set) var items=[Aesthetic]()
+    @Published private(set) var grouping=AestheticGrouping()
     @Published var feedback=""
     private let directory: URL
     private var tasks=[UUID:Task<Void,Never>]()
     var onAdd: (() -> Void)?
     private var file: URL {directory.appendingPathComponent("aesthetics.json")}
+    private var groupFile:URL {directory.appendingPathComponent("groups.json")}
+    private var groupingReadable=true
     init(directory: URL=FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support/FlowCloud/Aesthetics")) {
         self.directory=directory
         if let data=try? Data(contentsOf:file) {
@@ -66,6 +150,56 @@ enum ImageCollection {
             }
             catch {feedback="审美收藏无法读取，原文件已保留"}
         }
+        if let data=try? Data(contentsOf:groupFile) {
+            do {
+                let saved=try JSONDecoder().decode(AestheticGrouping.self,from:data)
+                guard Set(saved.groups.map(\.id)).count==saved.groups.count else {throw CocoaError(.fileReadCorruptFile)}
+                grouping=saved
+                let groupIDs=Set(saved.groups.map(\.id)),itemIDs=Set(items.map{$0.id.uuidString})
+                grouping.assignments=grouping.assignments.filter{itemIDs.contains($0.key) && groupIDs.contains($0.value)}
+            } catch {groupingReadable=false;feedback="分组信息无法读取，原文件已保留"}
+        }
+    }
+    @discardableResult private func saveGrouping(_ next:AestheticGrouping)->Bool {
+        guard groupingReadable else {feedback="分组信息无法读取，原文件已保留";return false}
+        do {
+            try FileManager.default.createDirectory(at:directory,withIntermediateDirectories:true)
+            try JSONEncoder().encode(next).write(to:groupFile,options:.atomic)
+            grouping=next;feedback="";return true
+        } catch {feedback="分组保存失败，请检查存储权限";return false}
+    }
+    @discardableResult func createGroup(_ raw:String)->UUID? {
+        let name=raw.trimmingCharacters(in:.whitespacesAndNewlines)
+        guard !name.isEmpty,name.count<=32,grouping.groups.count<48 else {feedback="分组名称需为 1–32 个字，最多 48 组";return nil}
+        var next=grouping;let id=UUID()
+        next.groups.append(AestheticGroup(id:id,name:name))
+        return saveGrouping(next) ? id:nil
+    }
+    func renameGroup(_ id:UUID,name raw:String) {
+        let name=raw.trimmingCharacters(in:.whitespacesAndNewlines)
+        guard !name.isEmpty,name.count<=32 else {feedback="分组名称需为 1–32 个字";return}
+        var next=grouping
+        guard let index=next.groups.firstIndex(where:{$0.id==id}) else {return}
+        next.groups[index].name=name;saveGrouping(next)
+    }
+    func moveGroup(_ id:UUID,by delta:Int) {
+        var next=grouping
+        guard let index=next.groups.firstIndex(where:{$0.id==id}),next.groups.indices.contains(index+delta) else {return}
+        next.groups.swapAt(index,index+delta);saveGrouping(next)
+    }
+    func dissolveGroup(_ id:UUID) {
+        var next=grouping
+        next.groups.removeAll{$0.id==id}
+        next.assignments=next.assignments.filter{$0.value != id}
+        saveGrouping(next)
+    }
+    func moveImages(_ ids:Set<UUID>,to group:UUID?) {
+        guard group==nil || grouping.groups.contains(where:{$0.id==group}) else {return}
+        let valid=Set(items.map(\.id)).intersection(ids)
+        guard !valid.isEmpty else {return}
+        var next=grouping
+        for id in valid {next.assignments[id.uuidString]=group}
+        saveGrouping(next)
     }
     func localURL(_ item: Aesthetic) -> URL? {
         guard let name=item.localName,name==URL(fileURLWithPath:name).lastPathComponent,
@@ -125,17 +259,18 @@ enum ImageCollection {
         guard FavoriteParser.webURL(url.absoluteString) != nil,
               image == nil || FavoriteParser.webURL(image?.absoluteString ?? "") != nil else {feedback="请加入图片或网页链接";return nil}
         if let existing=items.first(where:{FavoriteParser.key($0.source)==FavoriteParser.key(url) && (image==nil || $0.image==image)}) {
+            if existing.localName==nil && tasks[existing.id]==nil {feedback="";refresh(existing.id);return existing.id}
             feedback="这张图已收藏";return existing.id
         }
         guard items.count<120 else {feedback="最多保留 120 项";return nil}
         let item=Aesthetic(id:UUID(),title:String((title.isEmpty ? url.host ?? "图片":title).prefix(240)),author:String(author.prefix(120)),source:url,image:image)
         items.insert(item,at:0)
         guard save() else {items.removeAll{$0.id==item.id};return nil}
-        feedback="";onAdd?();refresh(item.id);return item.id
+        feedback="";refresh(item.id);return item.id
     }
     func add(_ raw: String) {
         guard let url=FavoriteParser.input(raw)?.url else {feedback="请粘贴 Pinterest、花瓣或图片链接";return}
-        let direct=["jpg","jpeg","png","webp","gif","heic","avif"].contains(url.pathExtension.lowercased())
+        let direct=ImageCollection.isImageURL(url)
         add(url:url,image:direct ? url:nil)
     }
     func refresh(_ id: UUID) {
@@ -143,24 +278,33 @@ enum ImageCollection {
         tasks[id]=Task { [weak self] in
             do {
                 var updated=original
+                var downloaded:Data?
+                if updated.image==nil && !ImageCollection.isImagePage(original.source) {
+                    downloaded=try? await ImageCollection.fetch(original.source,source:original.source)
+                    if downloaded != nil {updated.image=original.source}
+                }
                 if updated.image==nil {
-                    let meta=try await FavoriteParser.fetch(original.source)
+                    let meta=try await FavoriteParser.fetch(original.source,imageResolver:ImageCollection.pinImage)
                     updated.image=meta.image
                     if !meta.title.isEmpty {updated.title=meta.title}
                     if !meta.author.isEmpty {updated.author=meta.author}
                 }
                 guard let image=updated.image else {throw URLError(.cannotDecodeContentData)}
-                let data=try await ImageCollection.fetch(image,source:original.source)
+                let data:Data
+                if let downloaded {data=downloaded} else {data=try await ImageCollection.fetch(image,source:original.source)}
                 guard !Task.isCancelled,let self,let index=self.items.firstIndex(where:{$0.id==id}) else {return}
                 let name=id.uuidString+"."+(try ImageCollection.validated(data).preferredFilenameExtension ?? "png")
-                try data.write(to:self.directory.appendingPathComponent(name),options:.atomic)
+                let local=self.directory.appendingPathComponent(name)
+                try data.write(to:local,options:.atomic)
+                ImageCollection.invalidate(local)
                 let previous=self.items[index]
-                updated.localName=name;updated.error="";self.items[index]=updated
-                if !self.save() {self.items[index]=previous;if previous.localName==nil {try? FileManager.default.removeItem(at:self.directory.appendingPathComponent(name))}}
+                updated.localName=name;updated.error="";updated.previewRevision=UUID();self.items[index]=updated
+                if !self.save() {self.items[index]=previous;if previous.localName==nil {try? FileManager.default.removeItem(at:local)}}
+                else {self.onAdd?()}
                 self.tasks[id]=nil
             } catch {
                 guard !Task.isCancelled,let self,let index=self.items.firstIndex(where:{$0.id==id}) else {return}
-                self.items[index].error="未获取到图片，可用网页右键收藏图片"
+                self.items[index].error="未获取到原图，点击重试"
                 self.save();self.tasks[id]=nil
             }
         }
@@ -172,12 +316,196 @@ enum ImageCollection {
         ids.forEach {tasks[$0]?.cancel();tasks[$0]=nil}
         items.removeAll{ids.contains($0.id)}
         guard save() else {items=previous;return}
-        removed.compactMap(localURL).forEach {try? FileManager.default.removeItem(at:$0)}
+        removed.compactMap(localURL).forEach {ImageCollection.invalidate($0);try? FileManager.default.removeItem(at:$0)}
         feedback=""
+        if ids.contains(where:{grouping.group(for:$0) != nil}) {
+            var next=grouping;ids.forEach{next.assignments[$0.uuidString]=nil};saveGrouping(next)
+        }
     }
 }
 
 let aestheticStore=MainActor.assumeIsolated {AestheticStore()}
+
+private struct AestheticPreview:View {
+    let url:URL?
+    let failed:Bool
+    let revision:UUID?
+    @State private var preview:NSImage?
+    @State private var unavailable=false
+    init(url:URL?,failed:Bool,revision:UUID?) {
+        self.url=url;self.failed=failed;self.revision=revision
+        _preview=State(initialValue:url.flatMap(ImageCollection.cachedThumbnail))
+    }
+    var body:some View {
+        GeometryReader {geometry in
+            ZStack {
+                Color.primary.opacity(0.045)
+                if let preview {Image(nsImage:preview).resizable().scaledToFit().frame(width:geometry.size.width,height:geometry.size.height)}
+                else if failed || unavailable {Image(systemName:"photo.badge.exclamationmark").font(.system(size:24)).foregroundStyle(.secondary)}
+                else {ProgressView().controlSize(.small)}
+            }.frame(width:geometry.size.width,height:geometry.size.height).clipped()
+        }.aspectRatio(4/3,contentMode:.fit)
+            .clipShape(RoundedRectangle(cornerRadius:PanelGeometry.imageRadius,style:.continuous))
+            .task(id:(url?.absoluteString ?? "")+(revision?.uuidString ?? "")) {
+                unavailable=false
+                guard let url else {preview=nil;return}
+                if let cached=ImageCollection.cachedThumbnail(url) {preview=cached;return}
+                preview=nil
+                let result=await Task.detached(priority:.userInitiated) {ImageCollection.thumbnail(url)}.value
+                if !Task.isCancelled {preview=result;unavailable=result==nil}
+            }
+    }
+}
+
+private struct AestheticDetail:View {
+    let item:Aesthetic
+    let url:URL
+    let hover:(Bool)->Void
+    @State private var image:NSImage?
+    @State private var unavailable=false
+    private var title:String {
+        let value=item.title.trimmingCharacters(in:.whitespacesAndNewlines)
+        return value.isEmpty || value==item.source.host || value==item.source.absoluteString ? "图片预览":value
+    }
+    var body:some View {
+        VStack(spacing:12) {
+            Group {
+                if let image {Image(nsImage:image).resizable().scaledToFit()}
+                else if unavailable {Image(systemName:"photo.badge.exclamationmark").font(.system(size:24)).foregroundStyle(.secondary)}
+                else {ProgressView().controlSize(.small)}
+            }.frame(maxWidth:.infinity,maxHeight:.infinity)
+            HStack(spacing:12) {
+                VStack(alignment:.leading,spacing:4) {
+                    Text(title).font(RowTypography.title).foregroundStyle(.primary).lineLimit(1)
+                    Text(item.source.isFileURL ? "本地图片":"来源 · "+(item.source.host ?? "图片")).font(RowTypography.caption).foregroundStyle(.secondary).lineLimit(1)
+                }
+                Spacer(minLength:0)
+                Button {NSWorkspace.shared.open(url)} label:{Image(systemName:"arrow.up.right.square").font(PanelIcon.action).frame(width:28,height:28)}
+                    .help("打开原图").accessibilityLabel("打开原图")
+                Button {NSWorkspace.shared.open(item.source)} label:{Image(systemName:"link").font(PanelIcon.action).frame(width:28,height:28)}
+                    .help("打开来源").accessibilityLabel("打开来源")
+            }.buttonStyle(QuietButton())
+        }.padding(16).modifier(LiquidSurface(neckWidth:0,cornerRadius:32)).onHover(perform:hover)
+            .task(id:url) {
+                let loaded=await Task.detached(priority:.userInitiated) {()->NSImage? in
+                    guard let source=CGImageSourceCreateWithURL(url as CFURL,nil),
+                          let cg=CGImageSourceCreateThumbnailAtIndex(source,0,[kCGImageSourceCreateThumbnailFromImageAlways:true,kCGImageSourceThumbnailMaxPixelSize:1200,kCGImageSourceCreateThumbnailWithTransform:true] as CFDictionary) else {return nil}
+                    return NSImage(cgImage:cg,size:NSSize(width:cg.width,height:cg.height))
+                }.value
+                if !Task.isCancelled {image=loaded;unavailable=loaded==nil}
+            }
+    }
+}
+
+@MainActor private final class AestheticInspector:ObservableObject {
+    @Published private(set) var activeID:UUID?
+    private var anchors=[UUID:NSView]()
+    private var window:NSPanel?
+    private var hoverTask:Task<Void,Never>?
+    private var closeTask:Task<Void,Never>?
+    private var monitors=[Any]()
+    private var pinned=false
+    private var hoveredID:UUID?
+    func anchor(_ view:NSView,id:UUID) {anchors[id]=view}
+    func unanchor(_ view:NSView,id:UUID) {if anchors[id] === view {anchors[id]=nil}}
+    func hover(_ over:Bool,item:Aesthetic,url:URL?,owner:NSWindow) {
+        guard !pinned else {return}
+        if !over,hoveredID != item.id {return}
+        hoveredID=over ? item.id:nil
+        hoverTask?.cancel();closeTask?.cancel()
+        if over,let url {
+            if activeID != nil,activeID != item.id {dismiss(immediately:true);hoveredID=item.id}
+            hoverTask=Task { [weak self] in
+                try? await Task.sleep(for:.milliseconds(300))
+                guard !Task.isCancelled else {return}
+                self?.show(item,url:url,owner:owner,pin:false)
+            }
+        } else if activeID==item.id {scheduleClose()}
+    }
+    private func scheduleClose() {
+        closeTask?.cancel()
+        guard !pinned else {return}
+        closeTask=Task { [weak self] in
+            try? await Task.sleep(for:.milliseconds(220))
+            if !Task.isCancelled {self?.dismiss()}
+        }
+    }
+    private func inside(_ over:Bool) {
+        closeTask?.cancel()
+        if !over {scheduleClose()}
+    }
+    func show(_ item:Aesthetic,url:URL,owner:NSWindow,pin:Bool=true) {
+        hoverTask?.cancel();closeTask?.cancel()
+        guard let anchor=anchors[item.id],let host=anchor.window,let screen=host.screen else {return}
+        pinned=pin
+        let visible=screen.visibleFrame,rect=host.convertToScreen(anchor.convert(anchor.bounds,to:nil))
+        let size=NSSize(width:min(420,visible.width-32),height:min(352,visible.height-32))
+        let x=min(visible.maxX-size.width-16,max(visible.minX+16,rect.midX-size.width/2))
+        let below=rect.minY-12-size.height,above=rect.maxY+12
+        let y=min(visible.maxY-size.height-16,max(visible.minY+16,below>=visible.minY+16 ? below:above))
+        let target=NSRect(origin:NSPoint(x:x,y:y),size:size)
+        let fresh=window==nil
+        let panel=window ?? NSPanel(contentRect:target,styleMask:[.borderless,.nonactivatingPanel],backing:.buffered,defer:false)
+        panel.isOpaque=false;panel.backgroundColor = .clear;panel.hasShadow=false
+        panel.level=NSWindow.Level(rawValue:owner.level.rawValue+1)
+        panel.collectionBehavior=[.canJoinAllSpaces,.fullScreenAuxiliary,.stationary]
+        panel.appearance=owner.appearance
+        panel.contentView=NSHostingView(rootView:AestheticDetail(item:item,url:url,hover:{[weak self] in self?.inside($0)})
+            .environment(\.colorScheme,owner.appearance?.bestMatch(from:[.darkAqua,.aqua]) == .aqua ? .light:.dark))
+        if fresh {panel.setFrame(target.offsetBy(dx:0,dy:8),display:false);panel.alphaValue=0}
+        window=panel;activeID=item.id
+        if fresh {owner.addChildWindow(panel,ordered:.above);panel.orderFrontRegardless()}
+        NSAnimationContext.runAnimationGroup {context in
+            context.duration=NSWorkspace.shared.accessibilityDisplayShouldReduceMotion ? 0:0.22
+            context.timingFunction=CAMediaTimingFunction(name:.easeOut)
+            panel.animator().setFrame(target,display:true);panel.animator().alphaValue=1
+        }
+        if monitors.isEmpty {
+            if let token=NSEvent.addLocalMonitorForEvents(matching:[.leftMouseDown,.rightMouseDown,.keyDown],handler:{[weak self] event in
+                guard let self else {return event}
+                if event.type == .keyDown,event.keyCode==53 {self.dismiss();return nil}
+                if event.type != .keyDown,event.window !== self.window {
+                    let overAnchor=self.activeID.flatMap{self.anchors[$0]}.map {view in
+                        guard let window=view.window else {return false}
+                        return window.convertToScreen(view.convert(view.bounds,to:nil)).contains(NSEvent.mouseLocation)
+                    } ?? false
+                    if !overAnchor {self.dismiss()}
+                }
+                return event
+            }) {monitors.append(token)}
+            if let token=NSEvent.addGlobalMonitorForEvents(matching:[.leftMouseDown,.rightMouseDown],handler:{[weak self] _ in self?.dismiss()}) {monitors.append(token)}
+        }
+    }
+    func dismiss(immediately:Bool=false) {
+        hoverTask?.cancel();closeTask?.cancel();pinned=false;hoveredID=nil
+        activeID=nil;monitors.forEach(NSEvent.removeMonitor);monitors=[]
+        guard let panel=window else {return}
+        window=nil
+        if immediately {panel.parent?.removeChildWindow(panel);panel.orderOut(nil);return}
+        NSAnimationContext.runAnimationGroup({context in
+            context.duration=NSWorkspace.shared.accessibilityDisplayShouldReduceMotion ? 0:0.16
+            panel.animator().alphaValue=0
+            panel.animator().setFrameOrigin(NSPoint(x:panel.frame.minX,y:panel.frame.minY+8))
+        },completionHandler:{panel.parent?.removeChildWindow(panel);panel.orderOut(nil)})
+    }
+}
+
+private struct AestheticAnchor:NSViewRepresentable {
+    let id:UUID
+    let inspector:AestheticInspector
+    func makeNSView(context:Context)->NSView {let view=NSView();inspector.anchor(view,id:id);return view}
+    func updateNSView(_ view:NSView,context:Context) {inspector.anchor(view,id:id)}
+    func makeCoordinator()->Coordinator {Coordinator(id:id,inspector:inspector)}
+    final class Coordinator {
+        let id:UUID
+        let inspector:AestheticInspector
+        init(id:UUID,inspector:AestheticInspector) {self.id=id;self.inspector=inspector}
+    }
+    static func dismantleNSView(_ view:NSView,coordinator:Coordinator) {coordinator.inspector.unanchor(view,id:coordinator.id)}
+}
+
+private enum AestheticFilter:Equatable {case all,ungrouped,group(UUID)}
+enum AestheticAction:Equatable {case createGroup,upload,select}
 
 struct AestheticsView: View {
     @ObservedObject var store: AestheticStore
@@ -185,28 +513,150 @@ struct AestheticsView: View {
     let requestKeyboard: () -> Void
     @Binding var interacting: Bool
     var dropping = false
+    var active=true
+    var search=""
+    var command:Binding<AestheticAction?>?
+    @StateObject private var inspector=AestheticInspector()
+    @State private var filter=AestheticFilter.all
+    @State private var selecting=false
+    @State private var selected=Set<UUID>()
+    @State private var groupDraft=""
+    @State private var editingGroup:UUID?
+    @State private var enteringGroup=false
+    @State private var choosing=false
     @State private var draft=""
     @State private var enteringLink=false
     @FocusState private var editing: Bool
     private func chooseImages() {
-        interacting=true
+        choosing=true;interacting=true
         requestKeyboard()
         let panel=NSOpenPanel();panel.allowsMultipleSelection=true;panel.canChooseDirectories=false
         panel.allowedContentTypes=[.image];panel.prompt="上传图片"
         panel.beginSheetModal(for:owner) {response in
             if response == .OK {panel.urls.forEach(store.importFile)}
-            interacting=false
+            choosing=false;updateInteraction()
         }
     }
     private func addLink() {
         store.add(draft)
         if store.feedback.isEmpty {draft="";enteringLink=false;editing=false}
     }
+    private var visible:[Aesthetic] {
+        store.items.filter {item in
+            let matches:Bool
+            switch filter {
+            case .all:matches=true
+            case .ungrouped:matches=store.grouping.group(for:item.id)==nil
+            case .group(let id):matches=store.grouping.group(for:item.id)==id
+            }
+            return matches && (search.isEmpty || item.title.localizedCaseInsensitiveContains(search) || item.author.localizedCaseInsensitiveContains(search))
+        }
+    }
+    private func updateInteraction() {interacting=editing || choosing || enteringGroup || inspector.activeID != nil}
+    private func editGroup(_ group:AestheticGroup?=nil) {
+        inspector.dismiss();editingGroup=group?.id;groupDraft=group?.name ?? "";enteringGroup=true
+        requestKeyboard();editing=true;updateInteraction()
+    }
+    private func saveGroup() {
+        if let id=editingGroup {store.renameGroup(id,name:groupDraft)}
+        else if let id=store.createGroup(groupDraft) {
+            if !selected.isEmpty {store.moveImages(selected,to:id)}
+            filter = .group(id)
+        }
+        if store.feedback.isEmpty {enteringGroup=false;editing=false;selected=[];selecting=false;updateInteraction()}
+    }
+    @ViewBuilder private func destinations(_ ids:Set<UUID>)->some View {
+        Button("未分组") {store.moveImages(ids,to:nil)}
+        ForEach(store.grouping.groups) {group in
+            Button(group.name) {store.moveImages(ids,to:group.id)}
+        }
+        Divider()
+        Button("新建分组…") {selected=ids;editGroup()}
+    }
+    private func groupLabel(_ title:String,count:Int?=nil,selected:Bool)->some View {
+        HStack(spacing:6) {
+            Text(title).font(.system(size:12,weight:selected ? .semibold:.regular)).foregroundStyle(selected ? Color.primary:Color.secondary)
+            if let count {Text("\(count)").font(.system(size:11)).monospacedDigit().foregroundStyle(PanelTone.detail)}
+        }.fixedSize().frame(height:28)
+    }
+    private var groups:some View {
+        HStack(spacing:12) {
+            ScrollView(.horizontal) {
+                HStack(spacing:16) {
+                    Button {filter = .all} label:{groupLabel("全部",count:store.items.count,selected:filter == .all)}
+                    Button {filter = .ungrouped} label:{groupLabel("未分组",selected:filter == .ungrouped)}
+                    ForEach(store.grouping.groups) {group in
+                        Button {filter = .group(group.id)} label: {
+                            groupLabel(group.name,count:store.items.filter{store.grouping.group(for:$0.id)==group.id}.count,selected:filter == .group(group.id))
+                        }
+                            .contextMenu {
+                                Button("重命名…") {editGroup(group)}
+                                Button("向前移动") {store.moveGroup(group.id,by:-1)}.disabled(store.grouping.groups.first?.id==group.id)
+                                Button("向后移动") {store.moveGroup(group.id,by:1)}.disabled(store.grouping.groups.last?.id==group.id)
+                                Button("解散分组，保留图片") {store.dissolveGroup(group.id)}
+                            }
+                    }
+                }
+            }.scrollIndicators(.never)
+            if selecting {Menu("移动 \(selected.count)") {destinations(selected)}.disabled(selected.isEmpty)}
+            Button(selecting ? "完成":"选择") {inspector.dismiss();selecting.toggle();selected=[]}.foregroundStyle(selecting ? Color.primary:Color.secondary)
+            Button(action:chooseImages) {Image(systemName:"plus").font(PanelIcon.action).frame(width:24,height:28)}.help("上传图片").accessibilityLabel("上传图片")
+            Button {editGroup()} label:{Image(systemName:"folder.badge.plus").font(PanelIcon.action).frame(width:24,height:28)}.help("新建分组").accessibilityLabel("新建分组")
+                .popover(isPresented:$enteringGroup,attachmentAnchor:.rect(.bounds),arrowEdge:.bottom) {
+                    VStack(alignment:.leading,spacing:12) {
+                        Text(editingGroup==nil ? "新建分组":"重命名分组").font(RowTypography.title)
+                        TextField("分组名称",text:$groupDraft).textFieldStyle(.plain).focused($editing).onSubmit(saveGroup)
+                            .padding(10).background(Color.primary.opacity(0.06),in:RoundedRectangle(cornerRadius:12))
+                        HStack {Spacer();Button("取消") {enteringGroup=false};Button("保存",action:saveGroup)}.buttonStyle(QuietButton())
+                    }.font(.system(size:12)).padding(16).frame(width:260)
+                }
+        }.font(.system(size:11,weight:.medium)).buttonStyle(QuietButton()).frame(height:28)
+    }
+    private func card(_ item:Aesthetic)->some View {
+        let ids=selected.contains(item.id) ? selected:Set([item.id])
+        return VStack(alignment:.leading,spacing:6) {
+            Button {
+                if selecting {if !selected.insert(item.id).inserted {selected.remove(item.id)}}
+                else if let url=store.localURL(item) {inspector.show(item,url:url,owner:owner)}
+                else if !item.error.isEmpty {store.refresh(item.id)}
+            } label: {
+                AestheticPreview(url:store.localURL(item),failed:!item.error.isEmpty,revision:item.previewRevision)
+                    .overlay(alignment:.topLeading) {
+                        if selecting {Image(systemName:selected.contains(item.id) ? "checkmark.circle.fill":"circle").font(.system(size:16)).foregroundStyle(.white).shadow(radius:3).padding(8)}
+                    }
+            }.buttonStyle(PanelCardButtonStyle(selected:selected.contains(item.id),radius:PanelGeometry.imageRadius)).accessibilityLabel("预览 "+item.title)
+                .background(AestheticAnchor(id:item.id,inspector:inspector))
+                .onDrag {store.dragProvider(item)}
+                .onHover {inspector.hover($0 && !selecting && active,item:item,url:store.localURL(item),owner:owner)}
+            Text(item.title).font(RowTypography.title).lineLimit(1).truncationMode(.middle)
+            HStack(spacing:6) {
+                Text(item.source.isFileURL ? "本地图片":item.source.host?.contains("pinterest")==true || item.source.host?.contains("pinimg")==true ? "Pinterest":item.source.host?.contains("huaban")==true ? "花瓣":item.source.host ?? "图片")
+                    .font(RowTypography.detail).foregroundStyle(PanelTone.detail).lineLimit(1)
+                Spacer(minLength:0)
+                if !item.error.isEmpty {Button {store.refresh(item.id)} label:{Image(systemName:"arrow.clockwise").font(PanelIcon.action).foregroundStyle(.orange)}.buttonStyle(QuietButton()).help("获取失败 · 重试")}
+            }.padding(.trailing,28).frame(height:24)
+                .overlay(alignment:.trailing) {
+                    Button(role:.destructive) {store.remove(item.id)} label: {
+                        RemovalGlyph(height:24)
+                    }.buttonStyle(QuietButton()).help("删除这张图片")
+                        .accessibilityLabel("删除 "+item.title)
+                }
+        }.padding(PanelGeometry.inset).frame(maxWidth:.infinity,alignment:.leading)
+            .modifier(PanelCardSurface(selected:inspector.activeID==item.id || selected.contains(item.id)))
+            .contextMenu {
+                Menu("移至分组") {destinations(ids)}
+                Button("打开来源") {NSWorkspace.shared.open(item.source)}
+                if !item.source.isFileURL {Button("重新抓取") {store.refresh(item.id)}}
+                Button("保存来源到网页收藏") {_ = favoriteStore.add(item.source.absoluteString)}
+                Button("删除图片") {store.remove(item.id)}
+            }
+    }
     var body: some View {
-        VStack(spacing:16) {
+        VStack(spacing:12) {
+            if !store.grouping.groups.isEmpty || selecting || enteringGroup {groups}
             if enteringLink {
                 HStack(spacing:8) {
-                    TextField("图片或网页链接",text:$draft).textFieldStyle(.plain).focused($editing).onSubmit(addLink)
+                    TextField("Pinterest、花瓣或原图链接",text:$draft).textFieldStyle(.plain).focused($editing).onSubmit(addLink)
                     Button("添加",action:addLink)
                     Button("取消") {enteringLink=false;editing=false}
                 }.font(.system(size:12)).buttonStyle(QuietButton()).frame(height:32)
@@ -217,48 +667,52 @@ struct AestheticsView: View {
                         DropArtwork(images:true,active:dropping)
                         VStack(spacing:8) {
                             Text(dropping ? "松手收集图片":"拖入图片，收集灵感").font(.system(size:14,weight:.medium))
-                            Text("支持图片与网页链接").font(.system(size:11)).foregroundStyle(.secondary)
+                            Text("Pinterest · 花瓣 · 本地图片").font(.system(size:11)).foregroundStyle(.secondary)
                         }
                         Button("上传图片",action:chooseImages).font(.system(size:12,weight:.medium)).foregroundStyle(Color.cloudAccent).buttonStyle(QuietButton()).frame(height:24)
                     }.frame(height:160)
                 }
             } else {
-                DropWell(active:dropping) {
-                CompactScrollView(maximumHeight:220) {
-                    LazyVGrid(columns:[GridItem(.flexible()),GridItem(.flexible())],spacing:12) {
-                        ForEach(store.items) {item in
-                            VStack(alignment:.leading,spacing:6) {
-                                Button {if let local=store.localURL(item) {NSWorkspace.shared.open(local)} else {NSWorkspace.shared.open(item.source)}} label: {
-                                    Group {
-                                        if let url=store.localURL(item),let image=ImageCollection.thumbnail(url) {Image(nsImage:image).resizable().scaledToFill()}
-                                        else {Image(systemName:item.error.isEmpty ? "photo":"arrow.clockwise").font(.system(size:24)).foregroundStyle(.secondary).frame(maxWidth:.infinity)}
-                                    }.frame(height:90).frame(maxWidth:.infinity).clipped().clipShape(RoundedRectangle(cornerRadius:10))
-                                }.buttonStyle(QuietButton())
-                                    .onDrag {store.dragProvider(item)}
-                                Text(item.title).font(.system(size:11,weight:.medium)).lineLimit(1)
-                                HStack {
-                                    Text(item.author.isEmpty ? item.source.host ?? "图片":item.author).lineLimit(1)
-                                    Spacer(minLength:0)
-                                    Button {store.remove(item.id)} label:{Image(systemName:"trash")}.help("删除图片收藏")
-                                }.font(.system(size:10)).foregroundStyle(.secondary).buttonStyle(QuietButton())
-                                if !item.error.isEmpty {Text(item.error).font(.system(size:10)).foregroundStyle(.orange).lineLimit(2)}
-                            }.contextMenu {
-                                Button("打开来源") {NSWorkspace.shared.open(item.source)}
-                                if !item.source.isFileURL {Button("重新抓取") {store.refresh(item.id)}}
-                                Button("保存来源到网页收藏") {_ = favoriteStore.add(item.source.absoluteString)}
-                                Button("删除图片") {store.remove(item.id)}
-                            }
-                        }
+                Group {
+                    if visible.isEmpty {PanelEmptyState(title:"没有匹配的图片",height:160)}
+                    else {
+                        ScrollView(.horizontal) {
+                            LazyHStack(spacing:8) {ForEach(visible) {item in card(item).frame(width:132)}}
+                        }.scrollIndicators(.never).scrollBounceBehavior(.basedOnSize)
                     }
-                }}
-                HStack(spacing:16) {Button("上传图片",action:chooseImages);Spacer();Text("\(store.items.count) 张");Button("全部清除",action:store.clear)}
-                    .font(.system(size:11)).foregroundStyle(.secondary).buttonStyle(QuietButton())
+                }.frame(height:160).overlay {
+                    if dropping {RoundedRectangle(cornerRadius:PanelGeometry.cardRadius).strokeBorder(Color.cloudAccent.opacity(0.55),lineWidth:1).allowsHitTesting(false)}
+                }
             }
             if !store.feedback.isEmpty {Text(store.feedback).font(.system(size:10)).foregroundStyle(.secondary)}
         }.contextMenu {
+            Button("新建分组…") {editGroup()}
+            Button("选择多张图片") {inspector.dismiss();selecting=true}
             Button("上传图片",action:chooseImages)
             Button("粘贴图片链接") {if let raw=NSPasteboard.general.string(forType:.string) {store.add(raw)}}
             Button("输入图片链接") {enteringLink=true;requestKeyboard();editing=true}
-        }.onChange(of:editing) {interacting=editing}.onDisappear {interacting=false}
+            Button("清空审美收藏",action:store.clear)
+        }.onChange(of:editing) {if editing {requestKeyboard()};updateInteraction()}
+            .onChange(of:enteringGroup) {if !enteringGroup {editing=false};updateInteraction()}
+            .onChange(of:command?.wrappedValue) {
+                guard let action=command?.wrappedValue else {return}
+                switch action {
+                case .createGroup:editGroup()
+                case .upload:chooseImages()
+                case .select:inspector.dismiss();selecting=true
+                }
+                command?.wrappedValue=nil
+            }
+            .onChange(of:inspector.activeID) {updateInteraction()}
+            .onChange(of:filter) {inspector.dismiss();selected=[]}
+            .onChange(of:store.grouping.groups) {
+                if case .group(let id)=filter,!store.grouping.groups.contains(where:{$0.id==id}) {filter = .ungrouped}
+            }
+            .onChange(of:store.items.map(\.id)) {
+                selected.formIntersection(Set(store.items.map(\.id)))
+                if let id=inspector.activeID,!store.items.contains(where:{$0.id==id}) {inspector.dismiss()}
+            }
+            .onChange(of:active) {if !active {inspector.dismiss(immediately:true);editing=false;enteringGroup=false;interacting=false}}
+            .onDisappear {inspector.dismiss(immediately:true);interacting=false}
     }
 }

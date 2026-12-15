@@ -6,6 +6,9 @@ cd "$(dirname "$0")/.."
     cat <<'SWIFT'
 let headphones=ConnectedDevice(id:"a",name:"AirPods",symbol:"airpodspro")
 let phone=ConnectedDevice(id:"b",name:"iPhone",symbol:"iphone")
+let batteries=DeviceBattery.parse(["devices":[["device_address":"AA:BB:CC:DD:EE:FF","device_batteryLevelLeft":"81%","device_batteryLevelRight":"77%","device_batteryLevelCase":"54%"],["device_address":"11:22:33:44:55:66","device_batteryLevelMain":"101%"]]])
+precondition(batteries["aabbccddeeff"]?.parts==["左":81,"右":77,"盒":54])
+precondition(batteries["112233445566"]==nil && phone.batteryLabel=="电量未提供")
 var stream=DeviceChanges()
 precondition(stream.receive([headphones]).isEmpty)
 precondition(stream.receive([headphones,headphones]).isEmpty)

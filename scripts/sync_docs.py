@@ -93,6 +93,8 @@ def source_values(root):
     theme = read("PanelTheme.swift")
     hover = read("HoverContext.swift")
     build = read("build.command")
+    if "ScreenRecorder.swift" in build:
+        read("ScreenRecorder.swift")
     requirements = read("OfficeConversion/requirements.txt")
     preparation = read("OfficeConversion/prepare.command")
     minimum, default = capture(r"return\s+min\(maximumWidth,\s*max\((\d+),\s*preferredWidth\s*\?\?\s*(\d+)\)\)", main, "面板宽度")

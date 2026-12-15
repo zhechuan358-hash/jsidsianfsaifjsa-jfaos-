@@ -5,9 +5,10 @@ import PDFKit
 @preconcurrency import AVFoundation
 import UniformTypeIdentifiers
 import CryptoKit
+import CoreText
 
 enum ConversionFormat: String, CaseIterable, Identifiable {
-    case png, jpg, tiff, bmp, pdf, mov, mp4, m4a, wav, caf, txt, rtf, html, docx, xlsx
+    case png, jpg, tiff, bmp, pdf, mov, mp4, m4a, wav, caf, txt, rtf, html, docx, xlsx, zip
     var id: String { rawValue }
     var label: String { rawValue.uppercased() }
     var imageType: CFString? {
@@ -39,7 +40,7 @@ enum ConversionKind {
         case .pdf: return [.docx,.xlsx,.png,.jpg]
         case .video: return [.mov,.mp4]
         case .audio: return [.wav,.caf,.m4a]
-        case .text: return url.pathExtension.lowercased() == "txt" ? [.rtf,.html,.docx] : [.txt]
+        case .text: return url.pathExtension.lowercased() == "txt" ? [.pdf,.rtf,.html,.docx] : [.pdf,.txt]
         case .document: return url.pathExtension.lowercased() == "docx" ? [.pdf,.xlsx,.txt] : [.pdf,.docx,.xlsx,.txt]
         case .spreadsheet: return [.pdf,.docx]
         }
@@ -292,6 +293,10 @@ enum ConversionEngine {
     private static func text(_ source: URL,target: ConversionFormat,output: URL,cancellation: ConversionCancellation,checking: @Sendable () -> Void) throws {
         let dir=output.deletingLastPathComponent()
         let expected=try textutil(["-convert","txt","-encoding","UTF-8","-stdout",source.path],directory:dir,cancellation:cancellation)
+        if target == .pdf {
+            guard let value=String(data:expected,encoding:.utf8),!value.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty,value.utf16.count<=250_000 else {throw ConversionFailure("文字为空或超过 25 万字")}
+            try textPDF(value,output:output,cancellation:cancellation,checking:checking);return
+        }
         if target == .html {
             guard let value=String(data:expected,encoding:.utf8) else {throw ConversionFailure("文字编码无法读取")}
             let escaped=value.replacingOccurrences(of:"&",with:"&amp;").replacingOccurrences(of:"<",with:"&lt;").replacingOccurrences(of:">",with:"&gt;")
@@ -302,6 +307,27 @@ enum ConversionEngine {
         checking()
         let actual=try textutil(["-convert","txt","-encoding","UTF-8","-stdout",output.path],directory:dir,cancellation:cancellation)
         guard expected==actual else {throw ConversionFailure("文字校验失败，未发布输出")}
+    }
+    private static func textPDF(_ text:String,output:URL,cancellation:ConversionCancellation,checking:@Sendable ()->Void) throws {
+        let paragraph=NSMutableParagraphStyle();paragraph.lineSpacing=4
+        let attributed=NSAttributedString(string:text,attributes:[.font:NSFont.systemFont(ofSize:12),.paragraphStyle:paragraph,.foregroundColor:NSColor.black])
+        let framesetter=CTFramesetterCreateWithAttributedString(attributed)
+        var box=CGRect(x:0,y:0,width:595,height:842)
+        guard let context=CGContext(output as CFURL,mediaBox:&box,nil) else {throw ConversionFailure("PDF 无法创建")}
+        var offset=0,pages=0
+        while offset<attributed.length {
+            try cancellation.check();guard pages<100 else {context.closePDF();throw ConversionFailure("文本超过 100 页")}
+            let path=CGPath(rect:box.insetBy(dx:44,dy:44),transform:nil)
+            let frame=CTFramesetterCreateFrame(framesetter,CFRange(location:offset,length:0),path,nil)
+            let range=CTFrameGetVisibleStringRange(frame)
+            guard range.length>0 else {context.closePDF();throw ConversionFailure("文本无法分页")}
+            context.beginPDFPage(nil);CTFrameDraw(frame,context);context.endPDFPage()
+            offset+=range.length;pages+=1
+        }
+        context.closePDF();checking()
+        guard let document=PDFDocument(url:output),document.pageCount==pages else {throw ConversionFailure("PDF 页数校验失败")}
+        func clean(_ value:String)->String {value.precomposedStringWithCanonicalMapping.filter{!$0.isWhitespace}}
+        guard clean(document.string ?? "")==clean(text) else {throw ConversionFailure("PDF 文字完整性校验失败")}
     }
     private static func pcm(_ source: URL,output: URL,cancellation: ConversionCancellation,checking: @Sendable () -> Void) throws {
         let input=try AVAudioFile(forReading:source,commonFormat:.pcmFormatFloat32,interleaved:false)

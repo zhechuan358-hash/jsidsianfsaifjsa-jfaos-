@@ -20,7 +20,7 @@ class DocumentationIntegrationTests(unittest.TestCase):
         self.addCleanup(self.directory.cleanup)
         self.root = Path(self.directory.name)
         shutil.copytree(REPOSITORY / "docs/templates", self.root / "docs/templates")
-        sources = ["main.swift", "ConversionEngine.swift", "Conversion.swift", "Favorites.swift", "Aesthetics.swift", "PanelTheme.swift", "HoverContext.swift", "LiquidSurface.swift", "build.command", "OfficeConversion/requirements.txt", "OfficeConversion/prepare.command", "DownloadShelf.swift", "ClientTasks.swift", "CompressionEngine.swift"]
+        sources = ["main.swift", "ScreenRecorder.swift", "ConversionEngine.swift", "Conversion.swift", "Favorites.swift", "Aesthetics.swift", "PanelTheme.swift", "HoverContext.swift", "LiquidSurface.swift", "build.command", "OfficeConversion/requirements.txt", "OfficeConversion/prepare.command", "DownloadShelf.swift", "ClientTasks.swift", "CompressionEngine.swift"]
         sources += [str(path.relative_to(REPOSITORY / "FlowCloud")) for path in (REPOSITORY / "FlowCloud/Tests").glob("check-*") if path.is_file()]
         for name in sources:
             path = REPOSITORY / "FlowCloud" / name

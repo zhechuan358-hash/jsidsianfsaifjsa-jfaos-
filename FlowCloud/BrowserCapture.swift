@@ -25,7 +25,8 @@ struct BrowserCapture: Codable {
 struct BrowserReply: Codable {
     let ok: Bool
     let error: String
-    init(ok: Bool, error: String = "") { self.ok = ok; self.error = error }
+    var pending:Bool?
+    init(ok: Bool, error: String = "",pending:Bool=false) {self.ok=ok;self.error=error;self.pending=pending ? true:nil}
 }
 
 enum BrowserBridge {

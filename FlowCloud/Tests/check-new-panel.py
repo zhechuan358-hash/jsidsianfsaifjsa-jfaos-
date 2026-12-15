@@ -7,6 +7,7 @@ with tempfile.TemporaryDirectory(prefix='flowcloud-new-panel-') as temporary:
     main=(root/'main.swift').read_text()
     source=main[main.index('enum Destination:'):main.index('final class Monitor:')]
     parts=['import SwiftUI\n', source]
+    parts.append(main[main.index('struct QuietButton:'):main.index('struct NotchSlide:')])
     for name, end in [('BrowserCapture.swift',None),('Favorites.swift','struct FavoritesView:'),('Aesthetics.swift','let aestheticStore='),('Conversion.swift','let conversionStore='),('TaskReports.swift',None),('LiveActivities.swift','let liveActivities='),('DropWell.swift',None),('PanelTheme.swift',None)]:
         text=(root/name).read_text()
         parts.append(text.split(end)[0] if end else text)
@@ -21,6 +22,13 @@ precondition(try! JSONDecoder().decode(BrowserCapture.self,from:old).valid)
 let favorites=MainActor.assumeIsolated {FavoriteStore(file:directory.appendingPathComponent("favorites.json"))}
 let images=MainActor.assumeIsolated {AestheticStore(directory:directory.appendingPathComponent("images"))}
 let conversion=ConversionStore()
+let hub=ConversionStore()
+hub.add([directory.appendingPathComponent("file.txt")])
+precondition(hub.jobs.isEmpty && !hub.feedback.isEmpty)
+precondition(ConversionTool.pdf.targets(directory.appendingPathComponent("a.txt"),kind:.text)==[.pdf])
+precondition(ConversionTool.images.targets(directory.appendingPathComponent("a.pdf"),kind:.pdf).isEmpty)
+precondition(ConversionTool.archive.targets(directory.appendingPathComponent("a.bin"),kind:nil)==[.zip])
+conversion.tool = .formats
 let raw=directory.appendingPathComponent("原文.txt")
 try "文件保持原样".write(to:raw,atomically:true,encoding:.utf8)
 MainActor.assumeIsolated {
@@ -51,6 +59,44 @@ MainActor.assumeIsolated {
     images.importFile(localImage)
     let item=images.items[0]
     precondition(try! Data(contentsOf:images.localURL(item)!)==png,"Original image bytes changed")
+    let imagesFile=directory.appendingPathComponent("images/aesthetics.json")
+    let originalIndex=try! Data(contentsOf:imagesFile)
+    let first=images.createGroup("  视觉参考  ")!
+    let second=images.createGroup("动效参考")!
+    images.moveImages(Set([item.id,UUID()]),to:first)
+    images.renameGroup(first,name:"界面参考")
+    images.moveGroup(second,by:-1)
+    let grouped=AestheticStore(directory:directory.appendingPathComponent("images"))
+    precondition(grouped.grouping.groups.map(\.name)==["动效参考","界面参考"])
+    precondition(grouped.grouping.group(for:item.id)==first && grouped.grouping.assignments.count==1)
+    images.dissolveGroup(first)
+    precondition(images.grouping.group(for:item.id)==nil && images.items.count==1)
+    precondition(try! Data(contentsOf:imagesFile)==originalIndex,"Grouping changed the image index")
+    precondition(try! Data(contentsOf:images.localURL(item)!)==png,"Grouping changed or deleted original image bytes")
+    images.importFile(localImage)
+    let ids=Set(images.items.map(\.id))
+    images.moveImages(ids,to:second)
+    precondition(images.grouping.assignments.count==2,"Multi-selection did not move every image")
+    let removed=images.items[0],remaining=images.items[1]
+    let removedFile=images.localURL(removed)!
+    images.remove(removed.id)
+    precondition(images.items.map(\.id)==[remaining.id],"Single deletion removed another image")
+    precondition(!FileManager.default.fileExists(atPath:removedFile.path),"Deleted collection copy survived")
+    precondition(try! Data(contentsOf:images.localURL(remaining)!)==png,"Single deletion changed another image")
+    precondition(try! Data(contentsOf:localImage)==png,"Single deletion deleted the original source file")
+    precondition(images.grouping.assignments.count==1,"Deleting an image left its grouping behind")
+    let brokenDirectory=directory.appendingPathComponent("broken-groups")
+    try! FileManager.default.createDirectory(at:brokenDirectory,withIntermediateDirectories:true)
+    let brokenFile=brokenDirectory.appendingPathComponent("groups.json")
+    let brokenData=Data("invalid grouping".utf8)
+    try! brokenData.write(to:brokenFile)
+    let broken=AestheticStore(directory:brokenDirectory)
+    precondition(broken.createGroup("测试")==nil && broken.grouping.groups.isEmpty)
+    precondition(try! Data(contentsOf:brokenFile)==brokenData,"Malformed grouping was overwritten")
+    let unwritableDirectory=directory.appendingPathComponent("failed-group-write")
+    try! FileManager.default.createDirectory(at:unwritableDirectory.appendingPathComponent("groups.json"),withIntermediateDirectories:true)
+    let failedGroups=AestheticStore(directory:unwritableDirectory)
+    precondition(failedGroups.createGroup("测试")==nil && failedGroups.grouping.groups.isEmpty,"Failed grouping write was published as saved")
     let reloaded=AestheticStore(directory:directory.appendingPathComponent("images"))
     precondition(reloaded.items.count==1 && reloaded.localURL(reloaded.items[0]) != nil)
     exported=images.dragProvider(item)
@@ -83,6 +129,27 @@ precondition(DropRouting.destination(.aesthetics,file:true)==PanelSection.aesthe
 precondition(DropRouting.destination(.conversion,file:true)==PanelSection.conversion)
 precondition(DropRouting.destination(.notifications,file:true)==PanelSection.shelf)
 precondition(DropRouting.destination(.notifications,file:false,image:true)==PanelSection.aesthetics)
+precondition(ImageCollection.isImageURL(URL(string:"https://i.pinimg.com/originals/key")!))
+precondition(ImageCollection.isImageURL(URL(string:"https://gd-hbimg.huaban.com/image-key")!))
+precondition(ImageCollection.isImagePage(URL(string:"https://www.pinterest.com/pin/123/")!))
+precondition(!ImageCollection.isImagePage(URL(string:"https://pinterest.com.example.org/pin/123/")!))
+let dragHTML="<a href='https://www.pinterest.com/pin/123/'><img data-src='https://example.org/old.jpg' src='https://i.pinimg.com/pin.jpg?x=1&amp;y=2'></a>"
+precondition(ImageCollection.droppedImage(dragHTML)?.absoluteString=="https://i.pinimg.com/pin.jpg?x=1&y=2")
+precondition(ImageCollection.droppedImage("<img src='javascript:bad'>")==nil)
+let pinterest="<script type='application/json'>{\"props\":{\"pins\":{\"456\":{\"images\":{\"orig\":{\"url\":\"https://i.pinimg.com/related.jpg\"}}},\"123\":{\"images\":{\"orig\":{\"url\":\"https://i.pinimg.com/requested.jpg\"}}}}}}</script>"
+precondition(ImageCollection.pinImage(pinterest,url:URL(string:"https://www.pinterest.com/pin/123/")!)?.lastPathComponent=="requested.jpg")
+precondition(ImageCollection.pinImage(pinterest,url:URL(string:"https://www.pinterest.com/pin/999/")!)==nil)
+let huaban="<script>window.__INITIAL_STATE__={\"pin\":{\"pin_id\":123,\"file\":{\"key\":\"actual_image-key\"}},\"user\":{\"avatar\":\"https://example.org/avatar.jpg\"}};</script>"
+precondition(ImageCollection.pinImage(huaban,url:URL(string:"https://huaban.com/pins/123/")!)?.absoluteString=="https://gd-hbimg.huaban.com/actual_image-key")
+MainActor.assumeIsolated {
+    images.importFile(localImage)
+    let local=images.localURL(images.items[0])!
+    precondition(ImageCollection.thumbnail(local) === ImageCollection.thumbnail(local),"Repeated tab visits decoded the image again")
+    let before=favorites.items.count
+    images.add("https://www.pinterest.com/pin/123/")
+    precondition(favorites.items.count==before,"Image links leaked into web favorites")
+    images.clear()
+}
 precondition(!MeetingActivity.confirmsCall("Zoom"))
 precondition(!MeetingActivity.confirmsCall("加入会议"))
 precondition(MeetingActivity.confirmsCall("Leave meeting"))
@@ -114,5 +181,5 @@ print("Original/alpha preservation, persistent image import, file/data drag expo
 ''')
     swift=directory/'main.swift';swift.write_text('\n'.join(parts))
     executable=directory/'check'
-    subprocess.run(['swiftc','-module-cache-path','/tmp/flowModules','-O',str(swift),str(root/'ConversionEngine.swift'),'-o',str(executable)],check=True)
+    subprocess.run(['swiftc','-module-cache-path','/tmp/flowModules','-O',str(swift),str(root/'ConversionEngine.swift'),str(root/'CompressionEngine.swift'),'-o',str(executable)],check=True)
     subprocess.run([str(executable),str(directory)],check=True)

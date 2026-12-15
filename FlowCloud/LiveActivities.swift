@@ -140,44 +140,47 @@ let liveActivities=LiveActivityWatcher()
 
 struct LiveActivityView: View {
     @ObservedObject var watcher:LiveActivityWatcher
+    var showsHealth=true
     var body:some View {
-        VStack(spacing:14) {
+        VStack(spacing:8) {
             if let music=watcher.music {
                 Button {Source(.application(music.bundle)).open(music.title)} label: {
                     HStack(alignment:.top,spacing:8) {
-                        Image(systemName:music.playing ? "waveform":"pause.fill").font(.system(size:17)).foregroundStyle(Color.cloudAccent).frame(width:24,height:24)
-                        VStack(alignment:.leading,spacing:6) {
-                            HStack {Text(music.title).font(.system(size:12,weight:.medium)).lineLimit(1);Spacer(minLength:8);Text(music.playing ? "播放中":"已暂停").font(.system(size:10)).foregroundStyle(Color.cloudAccent)}
-                            Text(music.artist).font(.system(size:11)).foregroundStyle(.secondary).lineLimit(1)
+                        Image(systemName:music.playing ? "waveform":"pause.fill").font(.system(size:18,weight:.regular)).foregroundStyle(.secondary).frame(width:24,height:18)
+                        VStack(alignment:.leading,spacing:4) {
+                            HStack {Text(music.title).font(.system(size:13,weight:.semibold)).lineLimit(1);Spacer(minLength:8);Text(music.playing ? "播放中":"已暂停").font(RowTypography.status).foregroundStyle(music.playing ? Color.primary:Color.secondary).frame(width:64,alignment:.trailing)}
+                            Text(music.artist).font(RowTypography.caption).foregroundStyle(.secondary).lineLimit(1)
                             if let fraction=music.fraction {
                                 GeometryReader {g in
                                     Capsule().fill(Color.primary.opacity(0.09)).overlay(alignment:.leading) {Capsule().fill(Color.cloudAccent).frame(width:g.size.width*fraction)}
                                 }.frame(height:2)
-                                HStack {Text(MusicActivity.seconds(music.position));Spacer();Text(MusicActivity.seconds(music.duration))}.font(.system(size:9)).monospacedDigit().foregroundStyle(.secondary)
+                                HStack {Text(MusicActivity.seconds(music.position)).foregroundStyle(.primary);Spacer();Text(MusicActivity.seconds(music.duration)).foregroundStyle(.secondary)}.font(RowTypography.metric).monospacedDigit()
                             }
                         }
                     }.contentShape(Rectangle())
-                }.buttonStyle(QuietButton())
+                }.buttonStyle(QuietButton()).padding(.horizontal,12).padding(.vertical,8)
+                    .background(Color.primary.opacity(0.045),in:RoundedRectangle(cornerRadius:PanelGeometry.cardRadius,style:.continuous))
             }
             ForEach(watcher.meetings) {meeting in
                 Button {Source(.application(meeting.id)).open(meeting.name)} label: {
                     HStack(spacing:8) {
-                        Image(systemName:"video").font(.system(size:17)).foregroundStyle(Color.cloudAccent).frame(width:24)
-                        VStack(alignment:.leading,spacing:5) {
-                            Text(meeting.name+" · 通话中").font(.system(size:12,weight:.medium))
+                        Image(systemName:"video").font(.system(size:18,weight:.regular)).foregroundStyle(.secondary).frame(width:24)
+                        VStack(alignment:.leading,spacing:4) {
+                            HStack {Text(meeting.name).font(.system(size:13,weight:.semibold)).lineLimit(1);Spacer(minLength:8);Text("通话中").font(RowTypography.status).foregroundStyle(.primary).frame(width:64,alignment:.trailing)}
                             HStack(spacing:12) {
                                 if let mic=meeting.microphone {Label(mic ? "麦克风开":"已静音",systemImage:mic ? "mic":"mic.slash")}
                                 if let camera=meeting.camera {Label(camera ? "摄像头开":"摄像头关",systemImage:camera ? "video":"video.slash")}
-                            }.font(.system(size:10)).foregroundStyle(.secondary)
+                            }.font(RowTypography.detail).foregroundStyle(.secondary)
                         }
                         Spacer(minLength:0)
                     }.contentShape(Rectangle())
-                }.buttonStyle(QuietButton())
+                }.buttonStyle(QuietButton()).padding(.horizontal,12).padding(.vertical,8)
+                    .background(Color.primary.opacity(0.045),in:RoundedRectangle(cornerRadius:PanelGeometry.cardRadius,style:.continuous))
             }
-            if !watcher.musicHealth.isEmpty {
+            if showsHealth && !watcher.musicHealth.isEmpty {
                 Button(watcher.musicHealth) {if watcher.musicHealth=="连接音乐状态" {watcher.connectMusic()} else {watcher.refresh()}}.font(.system(size:10)).foregroundStyle(.secondary).buttonStyle(QuietButton()).frame(maxWidth:.infinity,alignment:.leading)
             }
-            if !watcher.meetingHealth.isEmpty {Text(watcher.meetingHealth).font(.system(size:10)).foregroundStyle(.secondary).frame(maxWidth:.infinity,alignment:.leading)}
+            if showsHealth && !watcher.meetingHealth.isEmpty {Text(watcher.meetingHealth).font(.system(size:10)).foregroundStyle(.secondary).frame(maxWidth:.infinity,alignment:.leading)}
         }
     }
 }

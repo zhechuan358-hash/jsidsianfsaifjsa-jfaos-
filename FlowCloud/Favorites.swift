@@ -126,7 +126,7 @@ enum FavoriteParser {
         result.summary = String(result.summary.prefix(8_000))
         return result
     }
-    static func fetch(_ url: URL) async throws -> Metadata {
+    static func fetch(_ url: URL, imageResolver: ((String,URL)->URL?)? = nil) async throws -> Metadata {
         var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 15)
         request.setValue("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 Version/26.0 Safari/605.1.15", forHTTPHeaderField: "User-Agent")
         request.setValue("text/html,application/xhtml+xml", forHTTPHeaderField: "Accept")
@@ -147,7 +147,9 @@ enum FavoriteParser {
             data.append(byte)
         }
         guard let html = String(data: data, encoding: .utf8) ?? String(data: data, encoding: .utf16) else { throw URLError(.cannotDecodeContentData) }
-        return metadata(html, url: final)
+        var result=metadata(html,url:final)
+        if let image=imageResolver?(html,final) {result.image=image}
+        return result
     }
 }
 
@@ -257,6 +259,7 @@ struct FavoritesView: View {
     @Binding var interacting: Bool
     var requestKeyboard: () -> Void = {}
     var owner: NSWindow?
+    var query=""
     @FocusState private var editing: Bool
     @State private var draft = ""
     @State private var selection: UUID?
@@ -267,6 +270,7 @@ struct FavoritesView: View {
     private func add() {
         if store.add(draft) != nil { draft = "" }
     }
+    private var visible:[Favorite] {store.items.filter{query.isEmpty || $0.title.localizedCaseInsensitiveContains(query) || $0.summary.localizedCaseInsensitiveContains(query)}}
     private func open(_ item: Favorite) {
         guard let url = item.url else { selection = item.id; return }
         guard NSWorkspace.shared.open(url) else { store.feedback = "无法打开链接，请重试"; return }
@@ -283,46 +287,51 @@ struct FavoritesView: View {
                 Button {
                     if let value=NSPasteboard.general.string(forType:.string) {_ = store.add(value)}
                     else {store.feedback="剪贴板没有内容"}
-                } label:{Image(systemName:"doc.on.clipboard").font(.system(size:13)).frame(width:26,height:26)}
+                } label:{Image(systemName:"doc.on.clipboard").font(PanelIcon.action).frame(width:26,height:26)}
                     .buttonStyle(QuietButton()).help("收藏剪贴板内容").accessibilityLabel("收藏剪贴板内容")
-                Button(action: add) { Image(systemName: "plus").font(.system(size: 13, weight: .semibold)).frame(width: 26, height: 26) }
+                Button(action: add) { Image(systemName: "plus").font(PanelIcon.action).frame(width: 26, height: 26) }
                     .buttonStyle(QuietButton(filled: true)).help("添加收藏").accessibilityLabel("添加收藏")
             }.padding(.leading, 12).padding(.trailing, 6).frame(height: 38)
-                .background(Color.primary.opacity(0.07), in: RoundedRectangle(cornerRadius: 14))
+                .modifier(PanelCardSurface(selected:editing,radius:19))
             if store.items.isEmpty {
-                VStack(spacing: 8) {
-                    Image(systemName: "bookmark").font(.system(size: 26, weight: .light)).foregroundStyle(Color.cloudAccent)
-                    Text("还没有收藏").font(.system(size:12)).foregroundStyle(Color.primary.opacity(0.5))
-                }.frame(maxWidth:.infinity).frame(height:76)
+                PanelEmptyState(title:"还没有收藏",symbol:"bookmark",height:76)
+            } else if visible.isEmpty {
+                PanelEmptyState(title:"没有匹配的收藏",height:CGFloat(min(3,store.items.count))*78-6)
             } else {
                 ScrollView {
                     LazyVStack(spacing: 6) {
-                        ForEach(store.items) { item in
-                            Button { open(item) } label: { card(item) }.buttonStyle(QuietButton())
-                                .accessibilityHint(item.url == nil ? "查看收藏内容" : "打开原网页")
-                                .popover(isPresented: Binding(get: { selection == item.id }, set: { if !$0 { selection = nil } })) { detail(item.id) }
-                                .contextMenu {
-                                    Button("查看详情") { selection = item.id }
-                                    if let url = item.url {
-                                        Button("打开原内容") { NSWorkspace.shared.open(url) }
-                                        Button("重新抓取") { store.refresh(item.id) }.disabled(item.state == .fetching)
-                                    Button("转存图片到审美") {
-                                        aestheticStore.add(url: url, image: item.image, title: item.title, author: item.author)
+                        ForEach(visible) { item in
+                            ZStack(alignment: .trailing) {
+                                Button { open(item) } label: { card(item) }.buttonStyle(PanelCardButtonStyle(selected:selection==item.id))
+                                    .accessibilityHint(item.url == nil ? "查看收藏内容" : "打开原网页")
+                                    .popover(isPresented: Binding(get: { selection == item.id }, set: { if !$0 { selection = nil } })) { detail(item.id) }
+                                    .contextMenu {
+                                        Button("查看详情") { selection = item.id }
+                                        if let url = item.url {
+                                            Button("打开原内容") { NSWorkspace.shared.open(url) }
+                                            Button("重新抓取") { store.refresh(item.id) }.disabled(item.state == .fetching)
+                                            Button("转存图片到审美") {
+                                                aestheticStore.add(url: url, image: item.image, title: item.title, author: item.author)
+                                            }
+                                        }
+                                        Button("复制原内容") { copy(item.raw) }
+                                        Button("移除收藏") { store.remove(item.id) }
                                     }
-                                    }
-                                    Button("复制原内容") { copy(item.raw) }
-                                    Button("移除收藏") { store.remove(item.id) }
-                                }
+                                Button { store.remove(item.id) } label: {
+                                    RemovalGlyph(width:28,height:32)
+                                }.buttonStyle(QuietButton()).padding(.trailing, 6)
+                                    .help("移除这条收藏").accessibilityLabel("移除收藏：" + item.title)
+                            }
                         }
                     }
                 }.frame(height: CGFloat(min(3, store.items.count)) * 78 - 6).scrollBounceBehavior(.basedOnSize).thinScrollBar()
             }
-            if !store.feedback.isEmpty {
-                Text(store.feedback).font(.system(size:10)).foregroundStyle(Color.primary.opacity(0.5)).frame(maxWidth:.infinity,alignment:.leading)
+            if !store.feedback.isEmpty && store.feedback != "已收藏" {
+                Text(store.feedback).font(.system(size:11)).foregroundStyle(.secondary).frame(maxWidth:.infinity,alignment:.leading).padding(.horizontal,12)
             }
             if !store.items.isEmpty {
                 HStack {Text("\(store.items.count) 项");Spacer();Button("全部清除",action:store.clear).buttonStyle(QuietButton())}
-                    .font(.system(size:10)).foregroundStyle(.secondary)
+                    .font(.system(size:11)).foregroundStyle(.secondary).padding(.horizontal,12)
             }
         }
         .onAppear { requestKeyboard(); editing = true; interacting = true }
@@ -337,32 +346,32 @@ struct FavoritesView: View {
         .onExitCommand { editing = false; selection = nil; interacting = false; fold() }
     }
     private func card(_ item: Favorite) -> some View {
-        HStack(spacing: 10) {
+        HStack(spacing:8) {
             ZStack {
-                RoundedRectangle(cornerRadius: 10).fill(Color.primary.opacity(0.07))
+                RoundedRectangle(cornerRadius:PanelGeometry.imageRadius).fill(Color.primary.opacity(0.07))
                 if let image = item.image {
                     AsyncImage(url: image) { phase in
                         if let image = phase.image { image.resizable().scaledToFill() }
-                        else { Image(systemName: "link").foregroundStyle(Color.cloudAccent) }
+                        else { Image(systemName:"link").font(.system(size:20)).foregroundStyle(.secondary) }
                     }
-                } else { Image(systemName: item.url == nil ? "text.alignleft" : (item.source == "小红书" ? "bookmark.fill" : "link")).foregroundStyle(Color.cloudAccent) }
-            }.frame(width: 46, height: 46).clipShape(RoundedRectangle(cornerRadius: 10))
+                } else { Image(systemName:item.url == nil ? "text.alignleft":(item.source == "小红书" ? "bookmark.fill":"link")).font(.system(size:20)).foregroundStyle(.secondary) }
+            }.frame(width:46,height:46).clipShape(RoundedRectangle(cornerRadius:PanelGeometry.imageRadius))
             VStack(alignment: .leading, spacing: 4) {
-                Text(item.title).font(.system(size: 12, weight: .semibold)).lineLimit(1)
+                Text(item.title).font(RowTypography.title).lineLimit(1).truncationMode(.middle)
                 Text(item.state == .fetching ? "正在抓取内容…" : (!item.message.isEmpty ? item.message : (!item.summary.isEmpty ? item.summary : item.raw)))
-                    .font(.system(size: 10)).foregroundStyle(Color.primary.opacity(0.55)).lineLimit(1)
+                    .font(RowTypography.caption).foregroundStyle(PanelTone.body).lineLimit(1)
                 HStack(spacing: 5) {
                     Text(item.source)
                     if !item.author.isEmpty { Text("· " + item.author).lineLimit(1) }
                     Spacer(minLength: 0)
-                    if item.state == .fetching { ProgressView().controlSize(.mini).scaleEffect(0.7) }
-                    else { Image(systemName: item.state == .unavailable ? "arrow.clockwise" : "bookmark.fill").foregroundStyle(Color.cloudAccent.opacity(0.8)) }
-                }.font(.system(size: 9)).foregroundStyle(Color.primary.opacity(0.4))
-            }
-            Spacer(minLength: 0)
-        }.padding(.horizontal, 10).frame(height: 72).frame(maxWidth: .infinity, alignment: .leading)
-            .background(Color.primary.opacity(0.055), in: RoundedRectangle(cornerRadius: 15))
-            .contentShape(RoundedRectangle(cornerRadius: 15))
+                }.font(RowTypography.detail).foregroundStyle(PanelTone.detail)
+            }.frame(maxWidth:.infinity,alignment:.leading)
+            Group {
+                if item.state == .fetching {ProgressView().controlSize(.mini).scaleEffect(0.7)}
+                else {Image(systemName:item.state == .unavailable ? "arrow.clockwise":"bookmark.fill").font(PanelIcon.action).foregroundStyle(.secondary)}
+            }.frame(width:24,height:28)
+        }.padding(.horizontal,12).padding(.trailing,28).frame(height:72).frame(maxWidth:.infinity,alignment:.leading)
+            .contentShape(RoundedRectangle(cornerRadius:PanelGeometry.cardRadius,style:.continuous))
     }
     @ViewBuilder private func detail(_ id: UUID) -> some View {
         if let item = store.items.first(where: { $0.id == id }) {

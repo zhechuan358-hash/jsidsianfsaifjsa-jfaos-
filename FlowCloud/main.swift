@@ -29,7 +29,7 @@ func ticks() -> [UInt32]? {
 
 let folder = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support/FlowCloud")
 let input = folder.appendingPathComponent("progress")
-enum Destination: Equatable {
+enum Destination: Equatable, Codable {
     case conversation(UUID), web(URL), file(URL), application(String), battery, bluetooth, detail
     static func parse(_ raw:String) -> Destination {
         guard !raw.isEmpty, raw.utf8.count <= 2048,
@@ -136,7 +136,7 @@ struct NotificationSource:Hashable {
         return matches.count==1 ? matches[0]:nil
     }
 }
-struct NotificationKey:Hashable {
+struct NotificationKey:Hashable, Codable {
     let bundleIdentifier:String
     let text:String
 }
@@ -180,9 +180,69 @@ struct ReportedTask: Identifiable, Equatable {
     let file: URL
     var revision:Date = .distantPast
 }
+enum AutomaticTaskStatus:String {
+    case active, completed, waiting, failed, interrupted, unknown
+    var label:String {
+        switch self {
+        case .active:return "进行中"
+        case .completed:return "已完成"
+        case .waiting:return "待处理"
+        case .failed:return "失败"
+        case .interrupted:return "已中断"
+        case .unknown:return "未提供状态"
+        }
+    }
+    static func parse(_ text:String)->Self? {
+        switch text.trimmingCharacters(in:.whitespacesAndNewlines).lowercased() {
+        case "进行中","正在处理","处理中","running","in_progress","in progress":return .active
+        case "任务完成","已完成","completed","complete":return .completed
+        case "待处理","等待中","pending","queued":return .waiting
+        case "失败","failed","error":return .failed
+        case "已中断","已取消","cancelled","canceled","interrupted":return .interrupted
+        default:return nil
+        }
+    }
+}
+struct AutomaticTaskStep:Equatable {
+    let title:String
+    let status:AutomaticTaskStatus
+}
+struct AutomaticTask:Identifiable,Equatable {
+    let id:String
+    let bundleIdentifier:String
+    let client:String
+    var title:String
+    var status:AutomaticTaskStatus
+    var steps=[AutomaticTaskStep]()
+    var destination:Destination
+    var completedSteps:Int {steps.filter{$0.status == .completed}.count}
+    var currentStep:String? {status == .active ? steps.first{$0.status == .active}?.title:nil}
+    var summary:String {
+        ([client+" · "+status.label]+steps.map{step in
+            (step.status == .completed ? "✓ ":step.status == .active ? "→ ":"    ")+step.title+" · "+step.status.label
+        }).joined(separator:"\n")
+    }
+}
 enum PanelSection { case notifications, shelf, favorites, aesthetics, conversion }
 final class Monitor: ObservableObject {
-    @Published var expanded = false
+    private let historyURL:URL?
+    init(historyURL:URL?=nil) {
+        self.historyURL=historyURL
+        if let historyURL,let data=try? Data(contentsOf:historyURL),let saved=try? JSONDecoder().decode([SavedNotice].self,from:data) {
+            messages=saved.map(\.entry).filter{Date().timeIntervalSince($0.time)<=7*86400}.sorted{$0.time>$1.time}
+        }
+    }
+    func saveHistory() {
+        guard let historyURL,let data=try? JSONEncoder().encode(messages.map(SavedNotice.init)) else {return}
+        do {try FileManager.default.createDirectory(at:historyURL.deletingLastPathComponent(),withIntermediateDirectories:true);try data.write(to:historyURL,options:.atomic)}
+        catch {noticeHealth="通知记录保存失败"}
+    }
+    func pruneHistory(now:Date=Date()) {
+        let old=messages.count
+        messages.removeAll{now.timeIntervalSince($0.time)>7*86400}
+        if old != messages.count {saveHistory()}
+    }
+    @Published var expanded = false {didSet {if expanded {pendingBanners.removeAll()}}}
     @Published var section: PanelSection = .notifications
     var contentUntil=Date.distantPast
     var hasNewContent:Bool {Date()<contentUntil}
@@ -191,42 +251,53 @@ final class Monitor: ObservableObject {
         contentUntil=now.addingTimeInterval(5)
     }
     func resetSection(now:Date=Date()) {
-        if !expanded && now>=contentUntil && section != .notifications {section = .notifications}
+        if !expanded && now>=contentUntil && section != .notifications && section != .conversion {section = .notifications}
     }
     @Published var preferredWidth: CGFloat?
     @Published var maximumWidth: CGFloat = 720
     var resizing = false
     var contentWidth: CGFloat {
-        return min(maximumWidth,max(340,preferredWidth ?? 472))
+        return min(maximumWidth,max(340,preferredWidth ?? 600))
     }
     var windowWidth: CGFloat { contentWidth + 46 }
     var shelf: Bool {
         get { section == .shelf }
         set { section = newValue ? .shelf : .notifications }
     }
-    @Published var files: [URL] = []
+    @Published var files: [URL] = [] {didSet {onFilesChange?(files)}}
+    var onFilesChange:(([URL])->Void)?
     @Published var fileFeedback = ""
     @Published var dragTarget = false
     var favoriteInteraction = false
+    var popupTracking=false
+    var searchInteraction=false
     @Published var bar: CGFloat = 32
     @Published var gap: CGFloat = 180
     @Published var messages: [Entry] = []
     @Published var linked=(UserDefaults.standard.object(forKey:"connectApps") as? Bool) ?? true
     @Published var notificationFocus:String?
-    var visibleMessages:[Entry] {
-        let group=notificationFocus.flatMap{focus in messages.contains{$0.source.group==focus} ? focus:nil} ?? messages.first?.source.group
-        return messages.filter{$0.source.group==group}
+    @Published var activityFocus:String?
+    var compactApplications:[String] {
+        var seen=Set<String>()
+        return automaticTasks.filter{$0.status == .active || $0.status == .waiting}.map(\.bundleIdentifier).filter{seen.insert($0).inserted}
     }
-    var showingAppNotice:Bool {visibleMessages.first?.notificationKey != nil}
-    func selectNotification() {notificationFocus=visibleMessages.first?.source.group}
+    var visibleMessages:[Entry] {
+        guard let notificationFocus else {return messages}
+        return messages.filter{$0.source.group==notificationFocus}
+    }
+    var showingAppNotice:Bool {preview?.notificationKey != nil}
+    func selectNotification() {notificationFocus=banner ? preview?.source.group:nil}
     func clearVisibleNotifications() {
         let ids=Set(visibleMessages.map(\.id))
         messages.removeAll{ids.contains($0.id)}
         notificationFocus=nil
         banner=false
+        pendingBanners.removeAll{ids.contains($0.id)}
+        if let feedback,ids.contains(feedback.id) {self.feedback=nil}
+        saveHistory()
     }
-    func removeNotification(_ id: UUID) {messages.removeAll{$0.id==id};if messages.isEmpty {banner=false}}
-    func clearNotifications() {messages.removeAll();notificationFocus=nil;banner=false;pendingVisit=nil;transient=nil}
+    func removeNotification(_ id: UUID) {messages.removeAll{$0.id==id};pendingBanners.removeAll{$0.id==id};if feedback?.id==id {feedback=nil};if messages.isEmpty {banner=false};saveHistory()}
+    func clearNotifications() {messages.removeAll();pendingBanners.removeAll();notificationFocus=nil;banner=false;pendingVisit=nil;transient=nil;feedback=nil;saveHistory()}
     var pendingVisit:NotificationVisit?
     func beginVisit(_ bundleIdentifier:String)->NotificationVisit {
         let visit=NotificationVisit(bundleIdentifier:bundleIdentifier,entries:Set(messages.filter{$0.notificationKey?.bundleIdentifier==bundleIdentifier}.map(\.id)))
@@ -238,13 +309,55 @@ final class Monitor: ObservableObject {
         guard Date()<visit.expires else {pendingVisit=nil;return}
         guard visit.bundleIdentifier==bundleIdentifier else {return}
         pendingVisit=nil
-        messages.removeAll{visit.entries.contains($0.id)}
+        for i in messages.indices where visit.entries.contains(messages[i].id) {messages[i].read=true}
+        pendingBanners.removeAll{visit.entries.contains($0.id)}
+        saveHistory()
         notificationFocus=nil
         fold()
     }
     @Published var signal:ClientSignal = .checking
     @Published var clients=[ClientTask]()
+    @Published var automaticTasks=[AutomaticTask]()
+    @Published var taskHealth=""
+    var dismissedAutomaticTasks=[String:AutomaticTask]()
+    var automaticBaseline=false
+    var automaticStates=[String:AutomaticTaskStatus]()
+    private var automaticSteps=[String:[AutomaticTaskStep]]()
+    func receiveTasks(_ tasks:[AutomaticTask]) {
+        if automaticBaseline {
+            for task in tasks {
+                let previous=automaticStates[task.id]
+                guard task.status != .unknown,(previous != nil && previous != .unknown) || (previous == nil && task.status == .active) else {continue}
+                if previous != task.status {
+                    alert(task.client+" · "+task.title+" · "+task.status.label,Source(task.destination,"list.bullet"),task.summary)
+                } else if task.status == .active,let steps=automaticSteps[task.id],steps != task.steps,!task.steps.isEmpty {
+                    alert(task.client+" · "+task.title+" · "+(task.currentStep ?? "步骤已更新"),Source(task.destination,"list.bullet"),task.summary)
+                }
+            }
+        }
+        automaticBaseline=true
+        for task in tasks where task.status != .unknown || automaticStates[task.id]==nil {
+            automaticStates[task.id]=task.status
+            if !task.steps.isEmpty || automaticSteps[task.id]==nil {automaticSteps[task.id]=task.steps}
+        }
+        if automaticStates.count>256 {
+            automaticStates=Dictionary(tasks.map{($0.id,$0.status)},uniquingKeysWith:{$1})
+            automaticSteps=Dictionary(tasks.map{($0.id,$0.steps)},uniquingKeysWith:{$1})
+        }
+        if automaticTasks != tasks {automaticTasks=tasks}
+    }
     @Published var reportedTasks=[ReportedTask]()
+    func receiveReports(_ reports:[ReportedTask],completed:[ReportedTask]) {
+        if reportedTasks != reports {
+            for report in reports {
+                guard let previous=reportedTasks.first(where:{$0.id==report.id}),previous.plan != report.plan else {continue}
+                let step=report.plan.finished ? "已完成":report.plan.steps[report.plan.current]
+                alert(report.client+" · "+report.plan.title+" · "+step,Source(report.plan.destination,"list.bullet"),report.plan.summary)
+            }
+            reportedTasks=reports
+        }
+        for report in completed {alert(report.client+" · "+report.plan.title+" 已完成",Source(report.plan.destination,"checkmark.circle"),report.plan.summary)}
+    }
     @Published var noticeHealth="正在检查通知连接"
     @Published var hiddenClients=Set<String>()
     var onTaskDismiss:((ReportedTask)->Void)?
@@ -254,7 +367,7 @@ final class Monitor: ObservableObject {
     }
     @Published var trusted=AXIsProcessTrusted()
     @Published var plan:StagePlan?
-    var chat:Bool { linked && trusted && signal == .active && (clients.isEmpty || clients.contains{$0.signal == .active && !hiddenClients.contains($0.id)}) }
+    var chat:Bool { linked && (automaticTasks.contains{$0.status == .active} || (trusted && signal == .active && (clients.isEmpty || clients.contains{$0.signal == .active && !hiddenClients.contains($0.id)}))) }
     var connectionLabel:String {
         if !linked {return "连接应用"}
         return trusted ? "已授权" : "待授权"
@@ -270,7 +383,10 @@ final class Monitor: ObservableObject {
             added+=1
         }
         fileFeedback=added > 0 ? "已暂存 \(added) 项" : (files.count >= 8 ? "暂存已满，先移除一项" : "文件已暂存或不可访问")
-        if added>0 {receivedContent(.shelf)}
+        if added>0 {
+            receivedContent(.shelf)
+            alert("已暂存 \(added) 项",Source(files.last.map{.file($0)} ?? .detail,"tray.and.arrow.down"))
+        }
         return added > 0
     }
     var lastSnapshot:String?
@@ -292,16 +408,26 @@ final class Monitor: ObservableObject {
                 alert(next.title+" 已完成",Source(next.destination,"checkmark.circle.fill"),next.summary)
             }
             plan=nil
-        } else {plan=next}
+        } else {
+            if let previous=plan,previous.title==next.title,previous.current != next.current {
+                alert(next.title+" · "+next.steps[next.current],Source(next.destination,"list.bullet"),next.summary)
+            }
+            plan=next
+        }
     }
 
     @Published var transient:Entry?
+    @Published var feedback:Entry?
+    private var feedbackUntil=Date.distantPast
+    private var pendingBanners=[Entry]()
+    var canPresentCapsule:(()->Bool)?
     var preview:Entry? { transient ?? visibleMessages.first }
     @Published var banner=false {
         didSet { if !banner && transient != nil { transient=nil } }
     }
     var surfaceHeight:CGFloat = 132
-    var hasActivity:Bool { plan != nil || chat || fraction != nil || !reportedTasks.isEmpty }
+    var hasActivity:Bool { plan != nil || chat || fraction != nil || !reportedTasks.isEmpty || !automaticTasks.isEmpty }
+    var hasOngoingActivity:Bool {plan != nil || chat || fraction != nil || !reportedTasks.isEmpty || automaticTasks.contains{$0.status == .active || $0.status == .waiting}}
     var triggerWidth:CGFloat { gap+100 }
     var neckWidth:CGFloat {triggerWidth-12-2*min(13,bar/2)}
     var previewWidth:CGFloat {min(contentWidth,triggerWidth)}
@@ -322,34 +448,35 @@ final class Monitor: ObservableObject {
         return String(format:"%02d:%02d",seconds/60,seconds%60)
     }
     func expireBanner(now:Date=Date()) {
+        if feedback != nil && now>=feedbackUntil {feedback=nil}
         if banner && now>=until {banner=false}
-    }
-    func alert(_ text:String,_ source:Source=Source(),_ details:String="",snapshot:Data?=nil, ephemeral:Bool=false,notificationKey:NotificationKey?=nil) {
-        let item=Entry(text:text,source:source,details:details,snapshot:snapshot,notificationKey:notificationKey)
-        if ephemeral || source.destination == .battery {
-            guard !expanded, !banner || transient != nil else {return}
-            transient=item
-            until=Date().addingTimeInterval(3)
-            banner=true
-            return
+        if expanded {pendingBanners.removeAll();return}
+        if !banner && !pendingBanners.isEmpty && (canPresentCapsule?() ?? true) {
+            transient=pendingBanners.removeFirst();until=now.addingTimeInterval(3);banner=true
         }
-        transient=nil
-        messages.insert(item,at:0)
-        if !expanded {notificationFocus=source.group}
-        if messages.count > 30 { messages.removeLast() }
+    }
+    func alert(_ text:String,_ source:Source=Source(),_ details:String="",snapshot:Data?=nil, ephemeral:Bool=false,notificationKey:NotificationKey?=nil,record:Bool=true,capsule:Bool=true) {
+        let item=Entry(text:text,source:source,details:details,snapshot:snapshot,notificationKey:notificationKey)
+        if record {messages.insert(item,at:0)}
         if snapshot != nil {
             var bytes=0
-            messages.removeAll { entry in
-                guard let png=entry.snapshot else {return false}
+            for i in messages.indices {
+                guard let png=messages[i].snapshot else {continue}
                 bytes+=png.count
-                return bytes>max(snapshot?.count ?? 0,32*1024*1024)
+                if bytes>max(snapshot?.count ?? 0,32*1024*1024) {messages[i].snapshot=nil}
             }
         }
-        banner = !expanded
-        until = Date().addingTimeInterval(3)
+        pruneHistory();if record {saveHistory()}
+        guard capsule else {return}
+        feedback=item;feedbackUntil=Date().addingTimeInterval(3)
+        guard !expanded else {return}
+        pendingBanners.append(item)
+        if pendingBanners.count>100 {pendingBanners.removeFirst()}
+        expireBanner()
     }
     func refresh() {
         let now = Date()
+        pruneHistory(now:now)
         readPlan(now:now)
         let (level, ac) = battery()
         if power != "—" && ac != plugged { alert(ac ? "已接入电源" : "正在使用电池",Source(.battery,"bolt.fill",.primary)) }
@@ -392,9 +519,8 @@ final class Monitor: ObservableObject {
         } else { title = plugged ? "电源已连接" : "电池"; detail = power }
     }
     func toggle() {
-        if let end = deadline { paused = max(0,end.timeIntervalSinceNow); deadline = nil }
-        else { deadline = Date().addingTimeInterval(paused ?? 1500); paused = nil }
-        until = .distantPast
+        if let end = deadline { paused = max(0,end.timeIntervalSinceNow); deadline = nil;alert("专注已暂停",Source(.detail,"pause.fill")) }
+        else {let resumed=paused != nil;deadline = Date().addingTimeInterval(paused ?? 1500); paused = nil;alert(resumed ? "继续专注":"开始专注",Source(.detail,"timer"))}
         refresh()
     }
 }
@@ -430,10 +556,37 @@ func prepareLaunch() -> Int32 {
     return fd
 }
 let instanceFD=prepareLaunch()
-let model = Monitor()
+let model = Monitor(historyURL:folder.appendingPathComponent("notification-history.json"))
+conversionStore.onChange={job in
+    if job.status == .ready || (job.status == .failed && job.targets.isEmpty) {model.receivedContent(.conversion)}
+    let details=([job.error,job.warning,job.savings].filter{!$0.isEmpty}).joined(separator:"\n")
+    model.alert(job.tool.rawValue+" · "+job.source.lastPathComponent+" · "+job.status.rawValue,Source(.file(job.outputs.first ?? job.source),job.tool.symbol),details)
+}
+screenRecorder.onFinish={result in
+    switch result {
+    case .success(let file):model.alert("录屏已存入影片",Source(.file(file),"record.circle",.red))
+    case .failure(let error):
+        if error is CancellationError {model.alert("已取消录屏",Source(.detail,"record.circle"),capsule:false)}
+        else {model.alert("录屏未完成",Source(.detail,"record.circle",.red),error.localizedDescription+"\n首次使用请检查系统的屏幕录制授权。")}
+    }
+}
+let downloadShelf=try? DownloadShelf(stateURL:folder.appendingPathComponent("download-shelf.json"),desktop:FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Desktop"))
+if let downloadShelf {
+    model.files=downloadShelf.references
+    model.onFilesChange={downloadShelf.saveReferences($0)}
+    downloadShelf.onDirectory={directory,previous in
+        if let previous,let i=model.files.firstIndex(of:previous) {model.files[i]=directory}
+        else if !model.files.contains(directory) {model.files.insert(directory,at:0)}
+    }
+    downloadShelf.onDownload={url in
+        model.alert("已暂存下载 · "+url.lastPathComponent,Source(.file(url),"tray.and.arrow.down"))
+    }
+    downloadShelf.onError={model.fileFeedback=$0}
+}
 let hoverContext = HoverContext()
 let deviceWatcher = DeviceWatcher()
 let devicePresentation = DevicePresentation()
+model.canPresentCapsule={devicePresentation.current==nil && !hoverContext.overview}
 let favoriteStore = MainActor.assumeIsolated {
     let store=FavoriteStore()
     store.onAdd={[weak store] item in
@@ -442,13 +595,12 @@ let favoriteStore = MainActor.assumeIsolated {
     }
     return store
 }
-MainActor.assumeIsolated {aestheticStore.onAdd={model.receivedContent(.aesthetics)}}
 let browserInbox = BrowserInbox { capture in
     MainActor.assumeIsolated {
         if capture.kind == "image",let source=FavoriteParser.webURL(capture.url),let image=capture.image.flatMap(FavoriteParser.webURL) {
-            let saved=aestheticStore.add(url:source,image:image,title:capture.title,author:capture.author) != nil
-            if saved {model.receivedContent(.aesthetics)}
-            return BrowserReply(ok:saved,error:saved ? "":aestheticStore.feedback)
+            let id=aestheticStore.add(url:source,image:image,title:capture.title,author:capture.author)
+            let saved=id != nil
+            return BrowserReply(ok:saved,error:saved ? "":aestheticStore.feedback,pending:saved && aestheticStore.items.first{$0.id==id}?.localName==nil)
         }
         let saved = favoriteStore.add(capture) != nil
         return BrowserReply(ok: saved, error: saved ? "" : favoriteStore.feedback)
@@ -464,11 +616,31 @@ let hitPanel=IslandPanel(contentRect:.zero,styleMask:[.borderless,.nonactivating
 final class Trigger:NSButton {
     override func acceptsFirstMouse(for event:NSEvent?)->Bool {true}
     override func resetCursorRects(){addCursorRect(bounds,cursor:.pointingHand)}
+    override func mouseDown(with event:NSEvent) {
+        let point=convert(event.locationInWindow,from:nil)
+        let tasks=model.automaticTasks.filter{$0.status == .active || $0.status == .waiting}
+        if !screenRecorder.active,tasks.count>1,model.plan==nil,model.reportedTasks.isEmpty,
+           let index=TaskIconLayout.index(point:point,bar:model.bar,count:model.compactApplications.count) {
+            interaction.open(now:ProcessInfo.processInfo.systemUptime,allowance:0.5)
+            expand(true)
+            model.section = .notifications
+            model.activityFocus=model.compactApplications[index]
+            return
+        }
+        model.activityFocus=nil
+        super.mouseDown(with:event)
+    }
     override func draggingEntered(_ sender:NSDraggingInfo)->NSDragOperation {
         guard !hidden, !model.busy, !dialogActive,
-              sender.draggingPasteboard.canReadObject(forClasses:[NSURL.self,NSString.self],options:nil) else {return []}
+              sender.draggingPasteboard.canReadObject(forClasses:[NSURL.self,NSString.self,NSImage.self],options:nil) else {return []}
         let files=sender.draggingPasteboard.canReadObject(forClasses:[NSURL.self],options:[.urlReadingFileURLsOnly:true])
-        if !((model.section == .conversion && files) || (model.section == .aesthetics && !files)) {model.section=files ? .shelf:.favorites}
+        if model.section == .conversion && !files {return []}
+        let raw=sender.draggingPasteboard.string(forType:.URL) ?? sender.draggingPasteboard.string(forType:.string) ?? ""
+        let link=FavoriteParser.input(raw)?.url
+        let imageLink=link.map{ImageCollection.isImageURL($0) || ImageCollection.isImagePage($0)} ?? false
+        let image=sender.draggingPasteboard.canReadObject(forClasses:[NSImage.self],options:nil) ||
+            sender.draggingPasteboard.string(forType:.html).flatMap(ImageCollection.droppedImage) != nil
+        model.section=DropRouting.destination(model.section,file:files,image:image || imageLink)
         model.dragTarget=true
         interaction.open(now:ProcessInfo.processInfo.systemUptime,allowance:3)
         expand(true)
@@ -482,9 +654,20 @@ final class Trigger:NSButton {
         let urls=sender.draggingPasteboard.readObjects(forClasses:[NSURL.self],options:[.urlReadingFileURLsOnly:true]) as? [URL] ?? []
         if !urls.isEmpty {
             if model.section == .conversion {conversionStore.add(urls);return true}
+            if model.section == .aesthetics {urls.prefix(8).forEach(aestheticStore.importFile);return true}
             return model.stash(urls)
         }
-        if let text=sender.draggingPasteboard.string(forType:.string) ?? sender.draggingPasteboard.string(forType:.URL) {
+        let text=sender.draggingPasteboard.string(forType:.URL) ?? sender.draggingPasteboard.string(forType:.string)
+        if model.section == .aesthetics {
+            if let html=sender.draggingPasteboard.string(forType:.html),let image=ImageCollection.droppedImage(html) {
+                let source=text.flatMap{FavoriteParser.input($0)?.url} ?? image
+                return aestheticStore.add(url:source,image:image) != nil
+            }
+            if let image=sender.draggingPasteboard.readObjects(forClasses:[NSImage.self],options:nil)?.first as? NSImage,let data=image.tiffRepresentation {
+                aestheticStore.importImage(data,source:text.flatMap{FavoriteParser.input($0)?.url});return true
+            }
+        }
+        if let text {
             if model.section == .aesthetics {aestheticStore.add(text);return true}
             return favoriteStore.add(text) != nil
         }
@@ -532,7 +715,7 @@ struct NotchInteraction {
             }
         } else if trigger && !waitForExit && !dragging {
             if entered == nil {entered=now}
-            if now-(entered ?? now)>=0.15 {
+            if now-(entered ?? now)>=0.3 {
                 openedByHover=true
                 left=nil
                 return .show
@@ -549,7 +732,7 @@ func expand(_ show: Bool) {
     model.expanded=show
     model.banner=false
     if !show {flowPanel.ignoresMouseEvents=true}
-    if !show {model.resetSection()}
+    if !show {model.resetSection();model.activityFocus=nil}
 }
 func fold() {
     model.dragTarget=false
@@ -569,12 +752,12 @@ func track() {
     }
     let p=NSEvent.mouseLocation, r=hitPanel.frame
     let x=abs(p.x-r.midX), y=r.maxY-p.y
-    // Bridge the 8 pt gap for hover; clicks in the gap pass through.
-    let overTrigger=y>=0 && y<=r.height+13 && x<r.width/2
+    let overTrigger=HoverPolicy.trigger(p,frame:r)
+    let overBridge=HoverPolicy.bridge(p,frame:r,expanded:model.expanded)
     let overCard=model.expanded && x<model.contentWidth/2 && y>=r.height+8 && y<=r.height+8+model.surfaceHeight
     let overPreview=(model.banner || devicePresentation.current != nil) && x<model.previewWidth/2 && y>=r.height+8 && y<=r.height+8+(model.banner ? 44:DevicePresentation.height)
     flowPanel.ignoresMouseEvents = !overPreview && !overCard && !(overTrigger && y<=r.height)
-    switch interaction.update(now:ProcessInfo.processInfo.systemUptime,trigger:overTrigger,card:overCard || model.dragTarget || model.favoriteInteraction || model.resizing || Date()<model.contentUntil,expanded:model.expanded,dragging:NSEvent.pressedMouseButtons != 0,hoverAllowed:hoverContext.allowed) {
+    switch interaction.update(now:ProcessInfo.processInfo.systemUptime,trigger:overTrigger,card:overCard || overBridge || model.dragTarget || model.favoriteInteraction || model.searchInteraction || model.popupTracking || model.resizing || Date()<model.contentUntil,expanded:model.expanded,dragging:NSEvent.pressedMouseButtons != 0,hoverAllowed:hoverContext.allowed) {
     case .show: expand(true)
     case .hide: expand(false)
     case .none: break
@@ -598,8 +781,16 @@ func copyScreenshot(_ data:Data)->Bool {
     clipboard.clearContents()
     return clipboard.setData(data,forType:.png)
 }
-func capture(_ video: Bool) {
-    guard !model.busy else { return }
+func capture(_ video: Bool,selection:Bool=false) {
+    if video && !selection {
+        if screenRecorder.active {screenRecorder.stop();return}
+        guard !model.busy else {return}
+        let screen=flowPanel.screen ?? NSScreen.main
+        let display=(screen?.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value ?? CGMainDisplayID()
+        screenRecorder.start(displayID:display)
+        return
+    }
+    guard !model.busy && !screenRecorder.active else { return }
     model.busy = true
     fold()
     hitPanel.orderOut(nil); flowPanel.orderOut(nil)
@@ -608,7 +799,7 @@ func capture(_ video: Bool) {
         .appendingPathComponent("FlowCloud-\(Int(Date().timeIntervalSince1970)).mov")
     proc.executableURL = URL(fileURLWithPath:"/usr/sbin/screencapture")
     let temp=FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString+".png")
-    proc.arguments = video ? ["-i","-v",file.path] : ["-i","-t","png",temp.path]
+    proc.arguments = video ? ["-i","-v","-Jvideo",file.path] : ["-i","-t","png",temp.path]
     proc.terminationHandler = { result in
         DispatchQueue.main.async {
             model.busy = false
@@ -656,13 +847,37 @@ func registerKeys() {
 }
 
 struct Entry:Identifiable {
-    let id=UUID()
-    let time=Date()
+    var id=UUID()
+    var time=Date()
     let text:String
     let source:Source
     let details:String
-    let snapshot:Data?
+    var snapshot:Data?
     var notificationKey:NotificationKey?=nil
+    var read=false
+    func age(now:Date=Date())->String {
+        let seconds=max(0,now.timeIntervalSince(time))
+        if seconds<60 {return "刚刚"}
+        if seconds<3600 {return "\(Int(seconds/60))分钟前"}
+        if seconds<86400 {return "\(Int(seconds/3600))小时前"}
+        return "\(min(7,Int(seconds/86400)))天前"
+    }
+}
+
+struct SavedNotice:Codable {
+    let id:UUID
+    let time:Date
+    let text:String
+    let destination:Destination
+    let symbol:String
+    let details:String
+    let notificationKey:NotificationKey?
+    let read:Bool
+    init(_ entry:Entry) {
+        id=entry.id;time=entry.time;text=entry.text;destination=entry.source.destination;symbol=entry.source.symbol
+        details=entry.details;notificationKey=entry.notificationKey;read=entry.read
+    }
+    var entry:Entry {Entry(id:id,time:time,text:text,source:Source(destination,symbol),details:details,snapshot:nil,notificationKey:notificationKey,read:read)}
 }
 
 struct Source:Equatable {
@@ -680,6 +895,7 @@ struct Source:Equatable {
     }
     var group:String {
         if case .application(let id)=destination {return id}
+        if case .conversation=destination {return "com.openai.codex"}
         return "local.flowcloud"
     }
     var name:String? {
@@ -759,6 +975,29 @@ func showTaskInfo(_ title:String,_ body:String) {
     dialog.runModal()
 }
 
+func showAutomaticTaskInfo(_ task:AutomaticTask) {
+    fold();model.banner=false;dialogActive=true
+    defer {dialogActive=false}
+    let dialog=NSAlert()
+    dialog.messageText=task.title
+    dialog.informativeText=task.client+" · "+task.status.label+(task.steps.isEmpty ? "\n尚未提供步骤":"\n已完成 \(task.completedSteps)/\(task.steps.count) 步")
+    if !task.steps.isEmpty {
+        let scroll=NSScrollView(frame:NSRect(x:0,y:0,width:420,height:280))
+        scroll.hasVerticalScroller=true;scroll.autohidesScrollers=true;scroll.drawsBackground=false
+        let text=NSTextView(frame:scroll.bounds)
+        text.isEditable=false;text.drawsBackground=false;text.font = .systemFont(ofSize:12)
+        text.isVerticallyResizable=true;text.isHorizontallyResizable=false
+        text.autoresizingMask=[.width]
+        text.textContainer?.widthTracksTextView=true
+        text.textContainer?.containerSize=NSSize(width:420,height:CGFloat.greatestFiniteMagnitude)
+        text.string=task.summary
+        scroll.documentView=text;dialog.accessoryView=scroll
+    }
+    dialog.addButton(withTitle:"关闭")
+    NSApp.activate(ignoringOtherApps:true)
+    dialog.runModal()
+}
+
 struct SourceIcon:View {
     let source:Source
     var size:CGFloat=28
@@ -793,7 +1032,9 @@ struct JumpRow<Content:View>:View {
     var details:String=""
     var snapshot:Data?=nil
     var notificationApp:String?=nil
-    var iconSize:CGFloat=29
+    var iconSize:CGFloat=20
+    var showsSourceIcon=true
+    var accessoryWidth:CGFloat?=nil
     @ViewBuilder var content:()->Content
     @State private var hovering=false
     var body:some View {
@@ -816,10 +1057,11 @@ struct JumpRow<Content:View>:View {
             } else {source.open(title,details:details,notificationApp:notificationApp)}
         } label:{
             HStack(spacing:PanelGrid.gap) {
-                SourceIcon(source:source,size:iconSize).frame(width:PanelGrid.slot)
+                if showsSourceIcon {SourceIcon(source:source,size:iconSize).frame(width:PanelGrid.slot)}
                 content().frame(maxWidth:.infinity,alignment:.leading)
                 Image(systemName:source.destination == .detail ? "chevron.right":"arrow.up.right")
-                    .font(.system(size:10,weight:.semibold)).foregroundStyle(Color.primary.opacity(hovering ? 0.98:0.5))
+                    .font(.system(size:10,weight:.regular)).foregroundStyle(Color.primary.opacity(hovering ? 0.85:0.4))
+                    .frame(width:accessoryWidth)
             }.padding(.vertical,3).frame(minHeight:30)
                 .contentShape(Rectangle())
         }.buttonStyle(QuietButton()).help(snapshot != nil ? "预览截图":source.destination.label)
@@ -923,35 +1165,9 @@ func inspectBanners(_ pid:pid_t,sources:[NotificationSource])->[SystemNotice]? {
     }
     return found
 }
-func taskSignal(_ pid:pid_t)->ClientSignal {
-    let root=AXUIElementCreateApplication(pid)
-    AXUIElementSetMessagingTimeout(root,0.10)
-    guard let windows=field(root,"AXWindows") as? [AXUIElement], !windows.isEmpty else{return .limited}
-    let end=ProcessInfo.processInfo.systemUptime+0.42
-    var count=0
-    var seenButton=false
-    // Visit the bottom controls first. Never inspect text input or message values.
-    for window in windows.prefix(4) {
-        var stack=[window]
-        while let node=stack.popLast() {
-            count+=1
-            guard count<750, ProcessInfo.processInfo.systemUptime<end else{return .limited}
-            guard let role=field(node,"AXRole") as? String else {continue}
-            if role=="AXButton" {
-                seenButton=true
-                for key in ["AXDescription","AXTitle","AXIdentifier","AXHelp"] {
-                    if let value=field(node,key) as? String,ClientSignal.isStop(value) {return .active}
-                }
-                continue
-            }
-            if ["AXStaticText","AXTextArea","AXTextField","AXImage","AXLink"].contains(role){continue}
-            if let children=field(node,"AXChildren") as? [AXUIElement] {stack.append(contentsOf:children.suffix(200))}
-        }
-    }
-    return seenButton ? .idle:.limited
-}
-
 var reading=false, generation=0
+let clientTaskReader=ClientTaskReader()
+var automaticLastSeen=[String:Date]()
 var clientMisses=[String:Int]()
 var noticeStream=NotificationStream()
 var noticeSources=notificationSources()
@@ -989,9 +1205,11 @@ func updateBanners(){
 func updateLinks(){
     let authorized=AXIsProcessTrusted()
     if model.trusted != authorized {model.trusted=authorized;generation+=1}
-    guard model.linked,authorized else {
+    guard model.linked else {
         if model.signal != .checking {model.signal = .checking}
         if !model.clients.isEmpty {model.clients=[]}
+        if !model.automaticTasks.isEmpty {model.automaticTasks=[]}
+        model.taskHealth="";automaticLastSeen.removeAll()
         noticeStream=NotificationStream();clientMisses.removeAll()
         return
     }
@@ -1002,12 +1220,34 @@ func updateLinks(){
         !$0.isTerminated && (["com.openai.codex","com.openai.chat","com.bytedance.trae","cn.trae.app"].contains($0.bundleIdentifier ?? "") || ($0.activationPolicy == .regular && $0.localizedName?.lowercased().hasPrefix("trae")==true))
     }.map {($0.bundleIdentifier ?? String($0.processIdentifier),$0.localizedName ?? "客户端",$0.processIdentifier)}
     DispatchQueue.global(qos:.utility).async {
-        let states=clients.map{ClientTask(id:$0.0,name:$0.1,signal:taskSignal($0.2))}
+        let snapshots=clients.map{($0.0,clientTaskReader.read($0.0,name:$0.1,pid:$0.2,authorized:authorized))}
+        let states=clients.enumerated().map{index,client in ClientTask(id:client.0,name:client.1,signal:snapshots[index].1.signal)}
         let signals=states.map(\.signal)
         let result:ClientSignal=signals.contains(.active) ? .active : (signals.contains(.idle) ? .idle : (signals.isEmpty ? .missing:.limited))
         DispatchQueue.main.async {
             reading=false
-            guard model.linked,AXIsProcessTrusted(),cycle==generation else {return}
+            guard model.linked,cycle==generation else {return}
+            var seen=Set<String>()
+            var tasks=snapshots.flatMap{$0.1.tasks}.filter{seen.insert($0.id).inserted}
+            let now=Date(),ids=Set(tasks.map(\.id))
+            for task in tasks {automaticLastSeen[task.id]=now}
+            let partial=Set(snapshots.filter{!$0.1.complete}.map(\.0))
+            if authorized {
+                tasks.append(contentsOf:model.automaticTasks.filter{task in
+                    !ids.contains(task.id) && partial.contains(task.bundleIdentifier) && now.timeIntervalSince(automaticLastSeen[task.id] ?? .distantPast)<5
+                })
+            }
+            automaticLastSeen=automaticLastSeen.filter{now.timeIntervalSince($0.value)<5}
+            model.dismissedAutomaticTasks=model.dismissedAutomaticTasks.filter{key,value in
+                !tasks.contains(where:{$0.id==key && $0 != value})
+            }
+            tasks=tasks.filter{model.dismissedAutomaticTasks[$0.id] != $0}.enumerated().sorted {left,right in
+                if (left.element.status == .active) != (right.element.status == .active) {return left.element.status == .active}
+                return left.offset<right.offset
+            }.prefix(64).map(\.element)
+            model.receiveTasks(tasks)
+            let health=authorized && snapshots.contains(where:{!$0.1.complete || $0.1.signal == .limited}) ? "部分任务暂时无法读取":""
+            if model.taskHealth != health {model.taskHealth=health}
             clientMisses=clientMisses.filter{key,_ in states.contains{$0.id==key}}
             let stable=states.map {state -> ClientTask in
                 if state.signal == .active {clientMisses[state.id]=0;return state}
@@ -1040,13 +1280,24 @@ struct NotchSilhouette: Shape {
 }
 struct Wing:View {
     @ObservedObject private var live=liveActivities
+    @ObservedObject private var recorder=screenRecorder
     @ObservedObject var m:Monitor
     @ObservedObject private var connections = devicePresentation
     @ObservedObject private var converter = conversionStore
+    private var automatic:[AutomaticTask] {m.automaticTasks.filter{$0.status == .active || $0.status == .waiting}}
+    private var automaticLabel:String? {
+        guard let first=automatic.first else {return nil}
+        if automatic.count>1 {return "\(automatic.count) 项"}
+        return first.steps.isEmpty ? first.status.label:"\(first.completedSteps)/\(first.steps.count)"
+    }
     var body:some View {
         HStack(spacing:0){
             Group {
-                if m.showingAppNotice && (m.banner || m.expanded),let latest=m.preview {SourceIcon(source:latest.source,size:20)}
+                if recorder.active {Image(systemName:"stop.circle.fill").font(.system(size:20)).foregroundStyle(.red)}
+                else if m.showingAppNotice && m.banner && !m.hasOngoingActivity && !converter.busy,let latest=m.preview {SourceIcon(source:latest.source,size:20)}
+                else if automatic.count>1,m.plan==nil,m.reportedTasks.isEmpty {
+                    TaskIconStack(tasks:automatic,applications:m.compactApplications)
+                }
                 else if let plan=m.plan {
                     ActivityGlyph(size:20,tint:.white)
                         .overlay(Circle().trim(from:0,to:CGFloat(plan.current)/CGFloat(plan.steps.count))
@@ -1055,11 +1306,20 @@ struct Wing:View {
                     ActivityGlyph(size:20,tint:.white)
                         .overlay(Circle().trim(from:0,to:CGFloat(report.plan.current)/CGFloat(report.plan.steps.count))
                         .stroke(.white,style:StrokeStyle(lineWidth:1.6,lineCap:.round)).rotationEffect(.degrees(-90)).padding(-2))
+                } else if let task=automatic.first {
+                    ActivityGlyph(size:20,active:task.status == .active,tint:.white)
+                        .overlay {
+                            if !task.steps.isEmpty {
+                                Circle().trim(from:0,to:CGFloat(task.completedSteps)/CGFloat(task.steps.count))
+                                    .stroke(.white,style:StrokeStyle(lineWidth:1.6,lineCap:.round)).rotationEffect(.degrees(-90)).padding(-2)
+                            }
+                        }
                 } else if m.chat {ActivityGlyph(size:21,tint:.white)}
                 else if m.fraction != nil && (!m.task.isEmpty || m.paused == nil) {ActivityGlyph(size:20,tint:.white)}
                 else if m.fraction != nil {SourceIcon(source:m.activeSource,size:20)}
                 else if converter.busy {ActivityGlyph(size:20,tint:.white)}
-                else if m.banner, let latest=m.preview {SourceIcon(source:latest.source,size:20)}
+                else if let feedback=m.feedback {NoticeIcon(entry:feedback,size:16)}
+                else if m.banner, let latest=m.preview {NoticeIcon(entry:latest,size:16)}
                 else if !m.expanded, let event=connections.current {
                     Image(systemName:event.device.symbol).font(.system(size:17,weight:.medium)).foregroundStyle(.white)
                 }
@@ -1076,12 +1336,16 @@ struct Wing:View {
                         .symbolRenderingMode(.palette).foregroundStyle(m.messages.isEmpty ? Color.white.opacity(0.76):Color.white,.white)
                         .font(.system(size:12,weight:.medium))
                 }
-            }.frame(width:44)
+            }.frame(width:44).overlay {
+                if let feedback=m.feedback {EventPulse(started:feedback.time).id(feedback.id)}
+            }.help(recorder.active ? "停止录屏":m.feedback?.text ?? "当前状态")
             Color.clear.frame(width:m.gap)
-            Text(m.showingAppNotice && (m.banner || m.expanded) ? m.power : (m.plan?.countLabel ?? m.reportedTasks.first?.plan.countLabel ?? (m.fraction == nil ? (converter.busy ? "\(converter.pending.count) 项" : (m.hasNewContent && m.shelf && !m.files.isEmpty ? "\(m.files.count) 项" : m.power)) : m.detail)))
-                .font(.system(size:11,weight:.medium,design:.rounded)).monospacedDigit()
-                .foregroundStyle(Color.white)
-                .frame(width:44)
+            Group {
+                if recorder.active {RecordingClock(recorder:recorder).font(.system(size:11,weight:.medium,design:.rounded))}
+                else {Text(m.plan?.countLabel ?? m.reportedTasks.first?.plan.countLabel ?? automaticLabel ?? (m.fraction == nil ? (converter.busy ? "\(converter.pending.count) 项" : (m.hasNewContent && m.shelf && !m.files.isEmpty ? "\(m.files.count) 项" : m.power)) : m.detail))
+                        .font(.system(size:11,weight:.medium,design:.rounded)).monospacedDigit()
+                }
+            }.foregroundStyle(Color.white).frame(width:44)
         }.padding(.horizontal,6).frame(height:m.bar).background(.black,in:NotchSilhouette())
         .animation(.easeOut(duration:0.18),value:m.hasActivity)
     }
@@ -1093,29 +1357,166 @@ struct QuietButton:ButtonStyle {
         configuration.label.modifier(TextAction(pressed:configuration.isPressed))
     }
 }
-// Reveal the card from its bottom edge while its top remains behind the cutout.
-// Translation uses the live height for alerts, timers and the full history.
+// The surface changes its path; content keeps its natural size throughout.
 struct NotchSlide:ViewModifier,Animatable {
     var progress:CGFloat
-    let collapsedWidth:CGFloat
-    let expandedWidth:CGFloat
+    let retreat:CGFloat
     var animatableData:CGFloat {
         get {progress}
         set {progress=newValue}
     }
     func body(content:Content)->some View {
         let t=min(1.12,max(-0.08,progress))
-        let ratio=min(1,max(0.32,collapsedWidth/expandedWidth))
         content
-            .visualEffect { item,geometry in
-                item.offset(y:-geometry.size.height*(1-min(1,t)))
-            }
-            .scaleEffect(x:ratio+(1-ratio)*t,y:1,anchor:.top)
+            .offset(y:-retreat*(1-t))
             .opacity(min(1,max(0,t*5)))
     }
 }
+struct PanelEntrance:ViewModifier,Animatable {
+    var progress:CGFloat
+    var stage:CGFloat
+    var animatableData:CGFloat {get {progress} set {progress=newValue}}
+    func body(content:Content)->some View {
+        let t=min(1,max(0,(progress-0.12-stage*0.08)/(0.88-stage*0.08)))
+        content.opacity(t).offset(y:(1-t)*8)
+    }
+}
+struct NoticeSummary {
+    let title:String
+    let detail:String?
+    let context:String?
+    let status:String?
+    init(_ entry:Entry) {
+        var title=entry.text,detail:String?,context:String?,status:String?
+        let parts=entry.text.components(separatedBy:" · ")
+        let last=parts.last ?? ""
+        if entry.notificationKey != nil {
+            if parts.count>1 {
+                context=parts[0];title=parts[1]
+                if parts.count>2 {detail=parts.dropFirst(2).joined(separator:" · ")}
+            }
+        } else if entry.source.symbol=="externaldrive.fill",let prefix=["已连接磁盘 ","已推出磁盘 "].first(where:entry.text.hasPrefix) {
+            title=String(entry.text.dropFirst(prefix.count));status=prefix=="已连接磁盘 " ? "已连接":"已推出"
+        } else if parts.count>=3,let tool=ConversionTool.allCases.first(where:{$0.rawValue==parts[0] && $0.symbol==entry.source.symbol}),ConversionStatus(rawValue:last) != nil {
+            title=parts.dropFirst().dropLast().joined(separator:" · ");context=tool.rawValue;status=last
+        } else if entry.source.symbol=="bookmark.fill",["已收藏","这条内容已收藏"].contains(entry.text),!entry.details.isEmpty {
+            title=entry.details;status="已收藏";context="收藏"
+        } else if entry.text.hasPrefix("已暂存下载 · ") {
+            title=String(entry.text.dropFirst("已暂存下载 · ".count));status="已暂存";context="下载"
+        } else if entry.source.symbol=="tray.and.arrow.down",entry.text.hasPrefix("已暂存 "),entry.text.hasSuffix(" 项") {
+            title="文件暂存";status=String(entry.text.dropFirst("已暂存 ".count))
+        } else {
+            let states:[String:(String,String)]=["已接入电源":("电源","已接入"),"正在使用电池":("电池","使用中"),"开始专注":("专注","已开始"),"继续专注":("专注","已继续"),"专注已暂停":("专注","已暂停"),"专注完成":("专注","已完成"),"截图已复制":("截图","已复制"),"截图已生成":("截图","已生成"),"录屏已存入影片":("录屏","已保存")]
+            if let state=states[entry.text],["bolt.fill","timer","pause.fill","viewfinder","record.circle"].contains(entry.source.symbol) {
+                title=state.0;status=state.1
+            } else {
+                if entry.source.symbol != "list.bullet",let suffix=[" 已完成"," 已连接"," 已断开"].first(where:entry.text.hasSuffix) {
+                    title=String(entry.text.dropLast(suffix.count));status=String(suffix.dropFirst())
+                }
+                if ["TRAE","TRAE CN","Codex","ChatGPT","FlowCloud"].contains(parts[0]),parts.count>1 {
+                    context=parts[0]
+                    if entry.source.symbol=="list.bullet",parts.count>=3 {
+                        title=parts.dropFirst().dropLast().joined(separator:" · ")
+                        detail=last
+                    } else {title=String(title.dropFirst((parts[0]+" · ").count))}
+                } else if entry.source.symbol=="list.bullet",parts.count>1 {
+                    title=parts[0];detail=parts.dropFirst().joined(separator:" · ")
+                }
+            }
+        }
+        self.title=title.isEmpty ? entry.text:title
+        self.detail=detail;self.context=context;self.status=status
+    }
+}
+
+private struct NoticeIcon:View {
+    let entry:Entry
+    var size:CGFloat=20
+    var body:some View {
+        Group {
+            if entry.notificationKey != nil || entry.source.group != "local.flowcloud" {
+                SourceIcon(source:entry.source,size:min(size,16))
+            } else {
+                Image(systemName:entry.source.symbol=="externaldrive.fill" ? "externaldrive":entry.source.symbol)
+                    .font(.system(size:min(size,16),weight:.regular)).foregroundStyle(.secondary)
+            }
+        }.frame(width:size,height:size).accessibilityHidden(true)
+    }
+}
+
+private struct NoticeText:View {
+    let summary:NoticeSummary
+    var compact=false
+    private var caption:String? {
+        if compact {
+            let values=[summary.context,summary.detail].compactMap{$0}.filter{!$0.isEmpty}
+            return values.isEmpty ? nil:values.joined(separator:" · ")
+        }
+        return summary.detail
+    }
+    var body:some View {
+        VStack(alignment:.leading,spacing:compact ? 2:4) {
+            HStack(spacing:8) {
+                Text(summary.title).font(RowTypography.title).foregroundStyle(.primary)
+                    .lineLimit(1).truncationMode(.middle)
+                Spacer(minLength:4)
+                if let status=summary.status {
+                    Text(status).font(RowTypography.status).monospacedDigit().fixedSize()
+                        .foregroundStyle(status=="失败" ? Color.orange:["已完成","已连接","已推出","已断开","已暂停","已保存","已复制","已生成","已收藏","已暂存"].contains(status) ? Color.secondary:Color.primary)
+                }
+            }
+            if let caption {Text(caption).font(RowTypography.caption).foregroundStyle(.secondary).lineLimit(1)}
+        }
+    }
+}
+
+private struct NoticeLabel:View {
+    let entry:Entry
+    var body:some View {
+        HStack(spacing:8) {
+            NoticeIcon(entry:entry)
+            NoticeText(summary:NoticeSummary(entry),compact:true)
+            Image(systemName:"chevron.right").font(.system(size:9,weight:.regular)).foregroundStyle(.tertiary)
+        }.padding(.horizontal,16).frame(height:44)
+            .accessibilityElement(children:.ignore).accessibilityLabel(entry.text)
+    }
+}
+
+private struct NotificationRowStyle:ViewModifier {
+    func body(content:Content)->some View {
+        content.padding(.horizontal,12).padding(.vertical,8)
+            .modifier(PanelCardSurface())
+    }
+}
+
+private struct NotificationRemoval:View {
+    let help:String
+    let action:()->Void
+    var body:some View {
+        Button(role:.destructive,action:action) {
+            RemovalGlyph()
+        }.buttonStyle(QuietButton()).help(help).accessibilityLabel(help)
+    }
+}
+
+private enum ComputerParameters {
+    static let system:String = {
+        let version=ProcessInfo.processInfo.operatingSystemVersion
+        return "macOS \(version.majorVersion).\(version.minorVersion).\(version.patchVersion)"
+    }()
+    static let memory=ByteCountFormatter.string(fromByteCount:Int64(ProcessInfo.processInfo.physicalMemory),countStyle:.memory)
+    static let processor:String = {
+        var size=0
+        guard sysctlbyname("machdep.cpu.brand_string",nil,&size,nil,0)==0,size>0 else {return "\(ProcessInfo.processInfo.processorCount) 核处理器"}
+        var value=[CChar](repeating:0,count:size)
+        guard sysctlbyname("machdep.cpu.brand_string",&value,&size,nil,0)==0 else {return "\(ProcessInfo.processInfo.processorCount) 核处理器"}
+        return String(cString:value)
+    }()
+}
+
 struct Cloud:View {
     @ObservedObject private var live=liveActivities
+    @ObservedObject private var recorder=screenRecorder
     @ObservedObject var m:Monitor
     @ObservedObject private var converter = conversionStore
     @ObservedObject private var favorites = favoriteStore
@@ -1126,72 +1527,134 @@ struct Cloud:View {
     @AppStorage("lightAppearance") private var lightAppearance=false
     @Environment(\.accessibilityReduceMotion) var reduce
     @State private var expandedHeight:CGFloat=132
-    var motion:Animation {reduce ? .easeOut(duration:0.14):.spring(response:0.52,dampingFraction:0.64,blendDuration:0.08)}
+    @State private var showingTaskHistory=false
+    @State private var query=""
+    @State private var aestheticAction:AestheticAction?
+    @FocusState private var searching:Bool
+    var motion:Animation {reduce ? .easeOut(duration:0.14):.spring(response:0.40,dampingFraction:0.86,blendDuration:0.08)}
     func row(_ e:Entry) -> some View {
-        HStack(spacing:8) {
-        JumpRow(source:e.source,title:e.text,details:e.details,snapshot:e.snapshot,notificationApp:e.notificationKey?.bundleIdentifier) {
-            VStack(alignment:.leading,spacing:4) {
-                Text(e.text).font(.system(size:14,weight:.medium)).lineLimit(1).truncationMode(.middle)
-                HStack(spacing:6){
-                    Text(e.snapshot != nil ? "预览截图":e.source.destination.label).lineLimit(1)
-                    Text(e.time,style:.time).monospacedDigit()
-                }.font(.system(size:11)).foregroundStyle(.secondary)
-            }
-        }
-        Button {m.removeNotification(e.id)} label:{Image(systemName:"trash").font(.system(size:11)).foregroundStyle(.secondary)}.buttonStyle(QuietButton()).help("删除通知")
-        }
-    }
-    var heading:some View {
-        HStack(spacing:8) {
-            Image(systemName:m.section == .favorites ? "bookmark" : (m.shelf ? "tray" : (m.visibleMessages.isEmpty ? (m.hasActivity ? "list.bullet":"bell"):"bell.fill")))
-                .font(.system(size:14,weight:.medium)).foregroundStyle(m.visibleMessages.isEmpty ? Color.primary.opacity(0.72):Color.cloudAccent).frame(width:PanelGrid.slot)
-            Text(m.section == .favorites ? "我的收藏" : (m.shelf ? "文件暂存" : (m.visibleMessages.isEmpty ? (m.hasActivity ? "任务进度":"暂无新通知"):(m.visibleMessages.first?.source.name ?? "通知")))).font(.system(size:14,weight:.semibold))
-            if m.section == .notifications && !m.visibleMessages.isEmpty {
-                Text(String(m.visibleMessages.count)).font(.caption).foregroundStyle(.secondary)
-                Button("全部清除"){m.clearNotifications()}.buttonStyle(QuietButton()).font(.caption).foregroundStyle(.secondary)
-                if let next=m.messages.first(where:{$0.source.group != m.visibleMessages.first?.source.group}) {
-                    Button("下一应用"){m.notificationFocus=next.source.group}.buttonStyle(.plain).font(.caption).foregroundStyle(.secondary)
+        let summary=NoticeSummary(e)
+        let taskStatus=e.notificationKey==nil && e.source.symbol=="list.bullet" ? AutomaticTaskStatus.parse(summary.detail ?? ""):nil
+        let status=summary.status ?? taskStatus?.label
+        return HStack(spacing:8) {
+        NoticeIcon(entry:e).frame(width:PanelGrid.slot)
+        JumpRow(source:e.source,title:e.text,details:e.details,snapshot:e.snapshot,notificationApp:e.notificationKey?.bundleIdentifier,showsSourceIcon:false,accessoryWidth:12) {
+            HStack(spacing:8) {
+                VStack(alignment:.leading,spacing:3) {
+                    Text(summary.title).font(.system(size:13,weight:.semibold)).foregroundStyle(.primary)
+                        .lineLimit(1).truncationMode(.middle)
+                    if taskStatus==nil,let detail=summary.detail {Text(detail).font(RowTypography.caption).foregroundStyle(.secondary).lineLimit(1)}
+                    HStack(spacing:6) {
+                        Text(summary.context ?? notificationName(e.source)).lineLimit(1)
+                        Text(e.age()).monospacedDigit().fixedSize()
+                        if e.read {Text("已查看").fixedSize()}
+                    }.font(RowTypography.detail).foregroundStyle(PanelTone.detail)
+                }.frame(maxWidth:.infinity,alignment:.leading)
+                if let status {
+                    Text(status).font(RowTypography.status).monospacedDigit().lineLimit(1)
+                        .foregroundStyle(status=="失败" ? Color.orange:["进行中","待处理"].contains(status) ? Color.primary:Color.secondary)
+                        .frame(width:64,alignment:.trailing)
                 }
             }
-            Spacer()
-        }.padding(.leading,PanelGrid.inset).padding(.trailing,PanelGrid.trailing).frame(height:24)
+        }
+        NotificationRemoval(help:"移除这条通知记录") {m.removeNotification(e.id)}
+        }.modifier(NotificationRowStyle())
+    }
+    var notificationFilters:some View {
+        HStack(spacing:12) {
+            Button("最近"){m.notificationFocus=nil}
+                .foregroundStyle(m.notificationFocus==nil ? Color.primary:Color.secondary)
+                .font(.system(size:12,weight:m.notificationFocus==nil ? .semibold:.regular))
+            ScrollView(.horizontal) {
+                HStack(spacing:12) {
+                    ForEach(notificationGroups,id:\.self) {id in
+                        let entries=m.messages.filter{$0.source.group==id}
+                        if let first=entries.first {
+                            Button {m.notificationFocus=id} label: {
+                                HStack(spacing:4) {
+                                    Text(notificationName(first.source))
+                                    Text("\(entries.count)").monospacedDigit()
+                                }.fixedSize()
+                            }.foregroundStyle(m.notificationFocus==id ? Color.primary:Color.secondary)
+                                .font(.system(size:11,weight:m.notificationFocus==id ? .semibold:.regular))
+                        }
+                    }
+                }
+            }.scrollIndicators(.never)
+        }.buttonStyle(QuietButton()).frame(height:24).padding(.horizontal,12)
+    }
+    func notificationName(_ source:Source)->String {
+        if source.group=="local.flowcloud" {return "本机"}
+        return source.name ?? (source.group=="com.openai.codex" ? "Codex":source.group.components(separatedBy:".").last ?? "应用")
+    }
+    var taskHistory:some View {
+        let archived=m.automaticTasks.filter{$0.status != .active && $0.status != .waiting}
+        return Group {
+            if !archived.isEmpty {
+                Button {withAnimation(reduce ? nil:.easeOut(duration:0.18)) {showingTaskHistory.toggle()}} label: {
+                    HStack(spacing:4) {Text("任务记录");Text("\(archived.count)").monospacedDigit();Image(systemName:showingTaskHistory ? "chevron.up":"chevron.down").font(.system(size:9))}
+                }.buttonStyle(QuietButton()).font(.system(size:10)).foregroundStyle(.secondary).fixedSize().frame(height:24)
+            }
+        }.padding(.leading,PanelGrid.inset).padding(.trailing,PanelGrid.trailing)
     }
     var activity:some View {
-        VStack(spacing:10) {
+        VStack(spacing:8) {
+            if m.activityFocus != nil {
+                Button("全部任务"){m.activityFocus=nil}.buttonStyle(QuietButton()).font(.system(size:11)).foregroundStyle(.secondary).frame(maxWidth:.infinity,alignment:.leading)
+            }
             if let plan=m.plan {
-                HStack {
-                JumpRow(source:Source(plan.destination,"list.bullet"),title:plan.title,details:plan.summary,iconSize:24) {
                     HStack(spacing:8) {
+                    SourceIcon(source:Source(.detail,"list.bullet"),size:20).frame(width:PanelGrid.slot)
+                    Button {Source(plan.destination,"list.bullet").open(plan.title,details:plan.summary)} label: {
                         stageContent(plan)
-                    }
-                }.frame(minHeight:38)
-                Button {try? FileManager.default.removeItem(at:m.planFile);m.plan=nil;m.lastSnapshot=nil} label:{Image(systemName:"trash")}.buttonStyle(QuietButton()).foregroundStyle(.secondary).help("删除任务")
-                }
+                    }.buttonStyle(QuietButton()).frame(maxWidth:.infinity,alignment:.leading)
+                    NotificationRemoval(help:"移除进度记录，保留原任务") {try? FileManager.default.removeItem(at:m.planFile);m.plan=nil;m.lastSnapshot=nil}
+                    }.modifier(NotificationRowStyle())
             }
-            ForEach(m.reportedTasks) {task in
-                HStack {
-                    JumpRow(source:Source(task.plan.destination,"list.bullet"),title:task.client+" · "+task.plan.title,details:task.plan.summary,iconSize:24) {
-                        stageContent(task.plan,client:task.client)
+            ForEach(taskClients,id:\.self) {client in
+                let reports=m.reportedTasks.filter{taskClient($0.client)==client}
+                let automatic=displayedTasks.filter{taskClient($0.client)==client}
+                let application=m.clients.first{taskClient($0.name)==client}
+                let source=Source(.application(automatic.first?.bundleIdentifier ?? application?.id ?? (client=="Codex" ? "com.openai.codex":client=="TRAE" ? "cn.trae.app":"com.openai.chat")))
+                    VStack(spacing:8) {
+                        ForEach(reports) {task in
+                            HStack(spacing:8) {
+                                SourceIcon(source:source,size:20).frame(width:PanelGrid.slot)
+                                Button {Source(task.plan.destination).open(task.plan.title,details:task.plan.summary)} label: {stageContent(task.plan,client:task.client)}
+                                    .buttonStyle(QuietButton()).frame(maxWidth:.infinity,alignment:.leading)
+                                NotificationRemoval(help:"移除进度记录，保留原任务") {m.removeReportedTask(task)}
+                            }.modifier(NotificationRowStyle())
+                        }
+                        ForEach(automatic) {task in
+                            HStack(spacing:8) {
+                                SourceIcon(source:Source(.application(task.bundleIdentifier)),size:20).frame(width:PanelGrid.slot)
+                                Button {showAutomaticTaskInfo(task)} label: {automaticContent(task)}
+                                    .buttonStyle(QuietButton()).frame(maxWidth:.infinity,alignment:.leading)
+                                    .help("查看任务步骤").contextMenu {
+                                        Button("查看步骤"){showAutomaticTaskInfo(task)}
+                                        Button(task.destination.label){Source(task.destination).open(task.title,details:task.summary)}
+                                    }
+                                NotificationRemoval(help:"移除显示，保留客户端原任务") {
+                                    m.dismissedAutomaticTasks[task.id]=task
+                                    m.automaticTasks.removeAll{$0.id==task.id}
+                                }
+                            }.modifier(NotificationRowStyle())
+                        }
+                        if reports.isEmpty && automatic.isEmpty,let application {
+                            HStack(spacing:8) {
+                                SourceIcon(source:source,size:20).frame(width:PanelGrid.slot)
+                                Button {source.open(client)} label: {
+                                    HStack(spacing:8) {ActivityGlyph(size:14,active:m.expanded);Text("正在处理");Spacer();Text("客户端未提供步骤").font(.system(size:10)).foregroundStyle(.secondary)}
+                                        .frame(minHeight:30)
+                                }.buttonStyle(QuietButton())
+                                NotificationRemoval(help:"移除显示，保留客户端原任务") {m.hiddenClients.insert(application.id)}
+                            }.modifier(NotificationRowStyle())
+                        }
                     }
-                    Button {m.removeReportedTask(task)} label:{Image(systemName:"trash")}.buttonStyle(QuietButton()).foregroundStyle(.secondary)
-                }
-            }
-            ForEach(m.clients.filter{client in client.signal == .active && !m.hiddenClients.contains(client.id) && !m.reportedTasks.contains(where:{task in task.client.lowercased()==client.name.lowercased() || (task.client=="TRAE" && client.name.lowercased().hasPrefix("trae"))})}) {client in
-                HStack {
-                JumpRow(source:Source(.application(client.id)),title:client.name,iconSize:26) {
-                    HStack(spacing:6) {
-                        Text(client.name)
-                        Spacer(minLength:4)
-                        ActivityGlyph(size:16,active:m.expanded)
-                        taskTag("处理中")
-                    }
-                }
-                Button {m.hiddenClients.insert(client.id)} label:{Image(systemName:"trash")}.buttonStyle(QuietButton()).foregroundStyle(.secondary)
-                }
             }
             if m.fraction != nil {
                 HStack {
-                    JumpRow(source:m.activeSource,title:m.title,details:m.task.isEmpty ? "本轮专注剩余 "+m.detail:m.title+" · "+m.detail,iconSize:26) {
+                    JumpRow(source:m.activeSource,title:m.title,details:m.task.isEmpty ? "本轮专注剩余 "+m.detail:m.title+" · "+m.detail,iconSize:20) {
                         HStack(spacing:8) {
                             Text(m.title).lineLimit(1).truncationMode(.middle)
                             Spacer(minLength:4)
@@ -1202,198 +1665,358 @@ struct Cloud:View {
                     if !m.task.isEmpty {
                         Button("清除"){m.task=""; try? "clear".write(to:input,atomically:true,encoding:.utf8);m.refresh()}.buttonStyle(.plain)
                     }
-                }
+                }.modifier(NotificationRowStyle())
             }
             if !m.task.isEmpty && (m.deadline != nil || m.paused != nil) {
-                JumpRow(source:Source(.detail,"timer",.orange),title:m.paused == nil ? "专注中":"已暂停",details:"本轮专注剩余 "+m.focusDetail,iconSize:26) {
+                JumpRow(source:Source(.detail,"timer",.orange),title:m.paused == nil ? "专注中":"已暂停",details:"本轮专注剩余 "+m.focusDetail,iconSize:20) {
                     HStack {
                         Text(m.paused == nil ? "专注中":"已暂停")
                         Spacer()
                         taskTag(m.focusDetail)
                     }
-                }
+                }.modifier(NotificationRowStyle())
             }
         }.font(.system(size:12,weight:.medium)).padding(.leading,PanelGrid.inset).padding(.trailing,PanelGrid.trailing)
     }
+    func taskClient(_ name:String)->String {name.lowercased().hasPrefix("trae") ? "TRAE":name}
+    var displayedTasks:[AutomaticTask] {
+        var seen=Set<String>()
+        return m.automaticTasks.filter{task in
+            if let focus=m.activityFocus,task.bundleIdentifier != focus {return false}
+            guard seen.insert(task.id).inserted,showingTaskHistory || task.status == .active || task.status == .waiting else {return false}
+            if case .conversation=task.destination {return !m.reportedTasks.contains{$0.plan.destination==task.destination}}
+            return true
+        }
+    }
+    var taskClients:[String] {
+        let fallback=m.clients.filter{$0.signal == .active && !m.hiddenClients.contains($0.id) && (m.activityFocus==nil || m.activityFocus==$0.id)}.map{taskClient($0.name)}
+        return Array(Set(displayedTasks.map{taskClient($0.client)}+m.reportedTasks.map{taskClient($0.client)}+fallback)).sorted()
+    }
     func taskTag(_ text:String)->some View {
-        Text(text).font(.system(size:10,weight:.medium)).monospacedDigit().lineLimit(1)
-            .foregroundStyle(Color.cloudAccent)
+        Text(text).font(RowTypography.status).monospacedDigit().lineLimit(1)
+            .foregroundStyle(text=="失败" ? Color.orange:["已完成","已暂停","已中断","已取消"].contains(text) ? Color.secondary:Color.primary)
     }
-    func stageContent(_ plan:StagePlan,client:String="")->some View {
-        VStack(alignment:.leading,spacing:6) {
-            HStack {
-                Text(plan.title).font(.system(size:12,weight:.medium)).lineLimit(1).truncationMode(.middle)
+    func automaticContent(_ task:AutomaticTask)->some View {
+        HStack(spacing:8) {
+        VStack(alignment:.leading,spacing:4) {
+            HStack(spacing:8) {
+                Text(task.title).font(.system(size:13,weight:.semibold)).lineLimit(1).truncationMode(.middle)
                 Spacer(minLength:8)
-                taskTag(plan.countLabel)
+                if task.status == .active {ActivityGlyph(size:14,active:m.expanded)}
             }
-            Text((client.isEmpty ? "":client+" · ")+plan.steps[min(plan.current,plan.steps.count-1)])
-                .font(.system(size:11)).foregroundStyle(.secondary).lineLimit(1)
-            HStack(spacing:3) {
-                ForEach(plan.steps.indices,id:\.self) {i in
-                    Capsule().fill(i<plan.current ? Color.cloudAccent:i==plan.current ? Color.cloudAccent.opacity(0.5):Color.primary.opacity(0.10)).frame(height:2)
-                }
-            }.accessibilityLabel("已完成 \(plan.current) 步，共 \(plan.steps.count) 步")
-        }.padding(.vertical,6)
+            HStack(spacing:8) {
+                Text(task.client+" · "+(task.currentStep ?? (task.steps.isEmpty ? "尚未提供步骤":task.status == .completed ? "全部步骤已完成":task.steps.first{$0.status != .completed}?.title ?? "步骤已完成")))
+                    .font(RowTypography.caption).foregroundStyle(.secondary).lineLimit(1)
+                Spacer(minLength:0)
+                if !task.steps.isEmpty {Text("\(task.completedSteps)/\(task.steps.count) 步").font(RowTypography.metric).monospacedDigit().foregroundStyle(.primary)}
+            }
+            if !task.steps.isEmpty || task.status == .active {
+                ActivityTrack(steps:task.steps.map(\.status),active:m.expanded && task.status == .active)
+            }
+        }.padding(.vertical,2).frame(maxWidth:.infinity,alignment:.leading)
+        taskTag(task.status.label).frame(width:64,alignment:.trailing)
+        Image(systemName:"chevron.right").font(.system(size:10)).foregroundStyle(.tertiary).frame(width:12)
+        }
     }
-    var footer:some View {
-        HStack(spacing:m.contentWidth<400 ? 4:10) {
-            Button {capture(false)} label:{HStack(spacing:8){Image(systemName:"viewfinder").frame(width:m.contentWidth<400 ? 18:PanelGrid.slot);Text("截图")}}.help("选区截图 · ⌥⌘S")
-            Button {capture(true)} label:{HStack(spacing:8){Image(systemName:"record.circle").frame(width:m.contentWidth<400 ? 18:PanelGrid.slot);Text("录屏")}}.help("选区录屏 · ⌥⌘R")
-            Button(action:m.toggle) {
-                HStack(spacing:8) {
-                    Image(systemName:m.deadline != nil ? "pause.fill":(m.paused != nil ? "play.fill":"timer")).frame(width:m.contentWidth<400 ? 18:PanelGrid.slot)
-                    Text(m.deadline != nil || m.paused != nil ? m.focusDetail : "专注").monospacedDigit()
-                }
-                    .frame(height:26).contentShape(Rectangle())
-            }.help(m.deadline != nil ? "暂停专注":(m.paused != nil ? "继续专注":"专注 25 分钟"))
-            if m.deadline != nil || m.paused != nil {
-                Button {m.deadline=nil;m.paused=nil;m.refresh()} label:{Image(systemName:"stop.fill")}.help("结束专注")
+    func stageContent(_ plan:StagePlan,client:String="FlowCloud")->some View {
+        HStack(spacing:8) {
+        VStack(alignment:.leading,spacing:4) {
+            HStack {
+                Text(plan.title).font(.system(size:13,weight:.semibold)).lineLimit(1).truncationMode(.middle)
+                Spacer(minLength:8)
+                ActivityGlyph(size:14,active:m.expanded && !plan.finished)
             }
-            Spacer()
-            Button {withAnimation(reduce ? nil:.spring(response:0.38,dampingFraction:0.6)) {lightAppearance.toggle()}} label: {
-                Image(systemName:lightAppearance ? "sun.max":"moon").contentTransition(.symbolEffect(.replace)).frame(width:24,height:28)
-            }.help(lightAppearance ? "切换暗色":"切换亮色").accessibilityLabel("切换亮暗模式")
-            Button {actions.bridge()} label:{Image(systemName:"link").frame(width:24,height:28)}.help(m.connectionLabel+" · 管理通知连接").accessibilityLabel("管理通知连接")
-            Button {NSApp.terminate(nil)} label:{Image(systemName:"power").frame(width:24,height:28)}.help("退出流体云").accessibilityLabel("退出流体云")
-        }.font(.system(size:12,weight:.medium)).foregroundStyle(Color.primary.opacity(0.60)).buttonStyle(QuietButton()).frame(height:34)
+            HStack(spacing:8) {
+                Text(client+" · "+(plan.finished ? "全部步骤已完成":plan.steps[plan.current])).font(RowTypography.caption).foregroundStyle(.secondary).lineLimit(1)
+                Spacer(minLength:0)
+                Text("\(plan.current)/\(plan.steps.count) 步").font(RowTypography.metric).monospacedDigit().foregroundStyle(.primary)
+            }
+            ActivityTrack(steps:plan.steps.indices.map{$0<plan.current ? .completed:$0==plan.current ? .active:.waiting},active:m.expanded && !plan.finished)
+        }.padding(.vertical,2).frame(maxWidth:.infinity,alignment:.leading)
+        taskTag(plan.finished ? "已完成":"进行中").frame(width:64,alignment:.trailing)
+        Image(systemName:"chevron.right").font(.system(size:10)).foregroundStyle(.tertiary).frame(width:12)
+        }
     }
     var sections:some View {
-        FluidTabs(selection:$m.section).frame(maxWidth:.infinity)
+        HStack(spacing:10) {
+            FluidTabs(selection:$m.section,compact:true).frame(width:m.contentWidth<420 ? 140:150,height:40)
+            HStack(spacing:6) {
+                Image(systemName:"magnifyingglass").font(PanelIcon.action).foregroundStyle(.secondary)
+                TextField(m.contentWidth<420 && !searching && query.isEmpty ? "":searchPlaceholder,text:$query)
+                    .textFieldStyle(.plain).font(.system(size:13)).focused($searching).accessibilityLabel(searchPlaceholder)
+            }.padding(.horizontal,12).frame(height:40).modifier(PanelCardSurface(selected:searching))
+                .help(searchPlaceholder)
+            if m.contentWidth>=420 {
+            Text("\(sectionCount)").font(.system(size:11,weight:.medium)).monospacedDigit().foregroundStyle(.secondary)
+                .frame(minWidth:20,minHeight:20).background(Color.primary.opacity(0.055),in:Circle())
+            }
+            Button(action:clearSection) {
+                RemovalGlyph(width:40,height:40)
+            }.foregroundStyle(.secondary)
+                .buttonStyle(QuietButton())
+                .help(m.section == .aesthetics ? "清空所有审美图片":"清除当前分类")
+                .accessibilityLabel(m.section == .aesthetics ? "清空所有审美图片":"清除当前分类")
+            Menu {
+                if m.section == .aesthetics {
+                    Button("新建分组…") {aestheticAction = .createGroup}
+                    Button("上传图片…") {aestheticAction = .upload}
+                    Button("选择多张图片") {aestheticAction = .select}
+                    Divider()
+                }
+                Button(m.deadline != nil ? "暂停专注":m.paused != nil ? "继续专注":"专注 25 分钟",action:m.toggle)
+                if m.deadline != nil || m.paused != nil {Button("结束专注") {m.deadline=nil;m.paused=nil;m.refresh()}}
+                Button(lightAppearance ? "切换暗色":"切换亮色") {withAnimation(reduce ? nil:.spring(response:0.38,dampingFraction:0.6)) {lightAppearance.toggle()}}
+                Button("管理通知连接…") {actions.bridge()}
+                Button("选区录屏") {capture(true,selection:true)}.disabled(recorder.active || m.busy)
+                Button("退出 FlowCloud") {NSApp.terminate(nil)}
+            } label:{Image(systemName:"gearshape").font(PanelIcon.action).frame(width:40,height:40)}
+                .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize().modifier(TextAction(pressed:false)).accessibilityLabel("工具与设置")
+        }.buttonStyle(.plain).frame(height:40)
+    }
+    private var searchPlaceholder:String {
+        switch m.section {
+        case .notifications:return "搜索通知…"
+        case .shelf:return "搜索文件…"
+        case .favorites:return "搜索收藏…"
+        case .aesthetics:return "搜索灵感…"
+        case .conversion:return "搜索转换任务…"
+        }
+    }
+    private var sectionCount:Int {
+        switch m.section {
+        case .notifications:return m.visibleMessages.count
+        case .shelf:return m.files.count
+        case .favorites:return favorites.items.count
+        case .aesthetics:return aesthetics.items.count
+        case .conversion:return converter.jobs.count
+        }
+    }
+    private func clearSection() {
+        switch m.section {
+        case .notifications:m.clearNotifications()
+        case .shelf:m.files.removeAll();m.fileFeedback=""
+        case .favorites:favorites.clear()
+        case .aesthetics:aesthetics.clear()
+        case .conversion:converter.clear()
+        }
+    }
+    private var captureTools:some View {
+        HStack(spacing:12) {
+            Button {capture(false)} label:{Label {Text("截图")} icon:{Image(systemName:"viewfinder").font(PanelIcon.action)}}
+                .fixedSize(horizontal:true,vertical:false).help("选区截图 · ⌥⌘S").accessibilityLabel("截图").disabled(recorder.active)
+            Button {capture(true)} label:{
+                Label {
+                    if recorder.active {RecordingClock(recorder:recorder).frame(width:32,alignment:.leading)}
+                    else {Text("录屏")}
+                } icon:{Image(systemName:recorder.active ? "stop.circle.fill":"record.circle").font(PanelIcon.action)}
+            }.foregroundStyle(recorder.active ? Color.red:Color.secondary)
+                .help(recorder.active ? "停止录屏 · ⌥⌘R":"直接录当前屏幕 · ⌥⌘R")
+                .accessibilityLabel(recorder.active ? "停止录屏":"录屏").disabled(recorder.phase == .stopping)
+                .contextMenu {Button("选区录屏") {capture(true,selection:true)}.disabled(recorder.active || m.busy)}
+            Spacer(minLength:0)
+            HStack(spacing:12) {
+                HStack(spacing:6) {
+                    Image(systemName:"cpu").font(PanelIcon.action)
+                    Text(m.cpu).monospacedDigit().frame(width:34,alignment:.trailing)
+                }
+                HStack(spacing:6) {
+                    Image(systemName:"memorychip").font(PanelIcon.action)
+                    Text(ComputerParameters.memory).monospacedDigit()
+                }
+            }.foregroundStyle(PanelTone.body).fixedSize()
+            Menu {
+                Text(ComputerParameters.system)
+                Text("处理器 · "+ComputerParameters.processor)
+                Text("内存 · "+ComputerParameters.memory)
+                Text("CPU 使用 · "+m.cpu)
+                Text("磁盘可用 · "+m.disk)
+                Text((m.plugged ? "已接电源 · ":"电池 · ")+m.power)
+                Divider()
+                Button("复制电脑参数") {
+                    let value=[ComputerParameters.system,"处理器："+ComputerParameters.processor,"内存："+ComputerParameters.memory,"CPU 使用："+m.cpu,"磁盘可用："+m.disk,(m.plugged ? "已接电源：":"电池：")+m.power].joined(separator:"\n")
+                    NSPasteboard.general.clearContents()
+                    NSPasteboard.general.setString(value,forType:.string)
+                }
+            } label: {
+                Image(systemName:"ellipsis").font(PanelIcon.action).frame(width:24,height:28)
+            }.menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize().modifier(TextAction(pressed:false))
+                .help("电脑参数 · 查看与复制").accessibilityLabel("电脑参数")
+        }.font(.system(size:11,weight:.medium)).foregroundStyle(.secondary)
+            .buttonStyle(QuietButton()).frame(height:28).padding(.horizontal,12)
     }
     var shelfContent:some View {
-        VStack(spacing:8) {
+        let files=m.files.filter{query.isEmpty || $0.lastPathComponent.localizedCaseInsensitiveContains(query)}
+        return VStack(spacing:8) {
             if m.files.isEmpty {
                 VStack(spacing:7) {
                     Image(systemName:m.dragTarget ? "tray.and.arrow.down.fill":"tray.and.arrow.down")
-                        .font(.system(size:26,weight:.light)).foregroundStyle(Color.cloudAccent)
+                        .font(PanelIcon.empty).foregroundStyle(Color.cloudAccent)
                         .symbolEffect(.bounce,value:m.dragTarget && !reduce)
                     Text(m.dragTarget ? "松手暂存":"拖入文件")
                         .font(.system(size:13,weight:.medium))
                 }.frame(maxWidth:.infinity).frame(height:110)
+            } else if files.isEmpty {
+                PanelEmptyState(title:"没有匹配的文件",height:148)
             } else {
-                ScrollView {
-                    LazyVGrid(columns:[GridItem(.flexible(),spacing:6),GridItem(.flexible(),spacing:6)],spacing:6) {
-                        ForEach(m.files,id:\.self) {url in
-                            Button {Source(.file(url),"doc").open(url.lastPathComponent)} label:{
-                                HStack(spacing:8) {
-                                    Image(nsImage:NSWorkspace.shared.icon(forFile:url.path)).resizable().frame(width:26,height:26)
-                                    VStack(alignment:.leading,spacing:3) {
-                                        Text(url.lastPathComponent).font(.system(size:11,weight:.medium)).lineLimit(1).truncationMode(.middle)
-                                        Text("拖出使用").font(.system(size:10)).foregroundStyle(Color.primary.opacity(0.48))
+                ScrollView(.horizontal) {
+                    LazyHStack(spacing:8) {
+                        ForEach(files,id:\.self) {url in
+                            let isDirectory=(try? url.resourceValues(forKeys:[.isDirectoryKey]).isDirectory)==true
+                            ZStack(alignment:.bottomTrailing) {
+                                Button {
+                                    if (try? url.resourceValues(forKeys:[.isDirectoryKey]).isDirectory)==true {fold();NSWorkspace.shared.open(url)}
+                                    else {Source(.file(url),"doc").open(url.lastPathComponent)}
+                                } label:{
+                                    VStack(alignment:.leading,spacing:8) {
+                                        Image(nsImage:NSWorkspace.shared.icon(forFile:url.path)).resizable().frame(width:40,height:40)
+                                            .frame(maxWidth:.infinity).frame(height:60)
+                                        Text(url.lastPathComponent).font(.system(size:14,weight:.semibold)).foregroundStyle(.primary)
+                                            .lineLimit(1).truncationMode(.middle).frame(height:20,alignment:.leading)
+                                        HStack {
+                                            Text(isDirectory ? "文件夹":url.pathExtension.isEmpty ? "文件":url.pathExtension.uppercased())
+                                                .font(.system(size:11)).foregroundStyle(.secondary).lineLimit(1)
+                                            Spacer(minLength:24)
+                                        }.frame(height:24)
+                                    }.padding(12).frame(width:140,height:144,alignment:.leading)
+                                        .contentShape(RoundedRectangle(cornerRadius:PanelGeometry.cardRadius))
+                                }.buttonStyle(PanelCardButtonStyle())
+                                    .onDrag {
+                                        let provider=NSItemProvider()
+                                        provider.registerDataRepresentation(forTypeIdentifier:UTType.fileURL.identifier,visibility:.all) {complete in
+                                            complete(url.dataRepresentation,nil)
+                                            return nil
+                                        }
+                                        return provider
                                     }
-                                    Spacer(minLength:0)
-                                }.padding(.horizontal,9).frame(height:50).frame(maxWidth:.infinity,alignment:.leading)
-                                    .background(Color.primary.opacity(0.07),in:RoundedRectangle(cornerRadius:12,style:.continuous))
-                                    .contentShape(RoundedRectangle(cornerRadius:12))
-                            }.buttonStyle(QuietButton())
-                                .onDrag {
-                                    let provider=NSItemProvider()
-                                    provider.registerDataRepresentation(forTypeIdentifier:UTType.fileURL.identifier,visibility:.all) {complete in
-                                        complete(url.dataRepresentation,nil)
-                                        return nil
+                                    .contextMenu {
+                                        Button("在访达中显示"){NSWorkspace.shared.activateFileViewerSelecting([url])}
+                                        Button("移除暂存"){m.files.removeAll{$0==url};m.fileFeedback=""}
                                     }
-                                    return provider
-                                }
-                                .contextMenu {
-                                    Button("在访达中显示"){NSWorkspace.shared.activateFileViewerSelecting([url])}
-                                    Button("移除暂存"){m.files.removeAll{$0==url};m.fileFeedback=""}
-                                }
-                                .help(url.lastPathComponent+" · 拖出使用，右键移除")
+                                    .help(url.lastPathComponent+" · 拖出使用，右键移除")
+                                Button {m.files.removeAll{$0==url};m.fileFeedback=""} label: {
+                                    RemovalGlyph(height:24)
+                                }.buttonStyle(QuietButton()).padding(.trailing,12).padding(.bottom,12)
+                                    .help("移除这项暂存，保留原文件").accessibilityLabel("移除暂存："+url.lastPathComponent)
+                            }
                         }
                     }
-                }.frame(height:CGFloat(min(2,(m.files.count+1)/2))*56-6).scrollBounceBehavior(.basedOnSize).thinScrollBar()
+                }.frame(height:148).scrollIndicators(.never).scrollBounceBehavior(.basedOnSize)
             }
             if !m.files.isEmpty {
                 HStack {
                     Text("\(m.files.count) 项").monospacedDigit()
                     Spacer()
-                    Button("清空"){m.files.removeAll();m.fileFeedback=""}.buttonStyle(.plain).help("只移除暂存引用，保留原文件")
-                }.font(.system(size:10)).foregroundStyle(Color.primary.opacity(0.48))
+                    Button("清空"){m.files.removeAll();m.fileFeedback=""}.buttonStyle(QuietButton()).help("只移除暂存引用，保留原文件")
+                }.font(.system(size:11)).foregroundStyle(PanelTone.detail).padding(.horizontal,12)
             }
             if !m.fileFeedback.isEmpty && !m.fileFeedback.hasPrefix("已暂存") {
                 Text(m.fileFeedback).font(.system(size:10)).foregroundStyle(Color.primary.opacity(0.6)).frame(maxWidth:.infinity,alignment:.leading)
+                    .padding(.horizontal,12)
             }
-        }.padding(12)
-            .background(RoundedRectangle(cornerRadius:18,style:.continuous).fill(Color.cloudAccent.opacity(m.dragTarget ? 0.12 : 0.035)))
+        }.padding(m.files.isEmpty ? 12:0)
+            .background(RoundedRectangle(cornerRadius:PanelGeometry.cardRadius,style:.continuous).fill(Color.cloudAccent.opacity(m.dragTarget ? 0.12:m.files.isEmpty ? 0.035:0)))
             .overlay {
                 if m.files.isEmpty || m.dragTarget {
-                    RoundedRectangle(cornerRadius:18,style:.continuous).strokeBorder(Color.cloudAccent.opacity(m.dragTarget ? 0.6:0.22),style:StrokeStyle(lineWidth:1,dash:[4,5])).allowsHitTesting(false)
+                    RoundedRectangle(cornerRadius:PanelGeometry.cardRadius,style:.continuous).strokeBorder(Color.cloudAccent.opacity(m.dragTarget ? 0.6:0.22),style:StrokeStyle(lineWidth:1,dash:[4,5])).allowsHitTesting(false)
                 }
             }
             .animation(motion,value:m.dragTarget)
     }
-    var notificationContent:some View {
-        VStack(spacing:14) {
-                HStack {
-                    Button {actions.bridge()} label:{Text(m.noticeHealth.replacingOccurrences(of:"第三方通知 · ",with:""))}.buttonStyle(QuietButton())
+    private var notificationOverview:some View {
+        let health=[m.taskHealth,m.linked && !m.trusted ? m.noticeHealth.replacingOccurrences(of:"第三方通知 · ",with:""):"",live.meetingHealth].filter{!$0.isEmpty}
+        let hasHistory=m.automaticTasks.contains{$0.status != .active && $0.status != .waiting}
+        return Group {
+            if !health.isEmpty || !live.musicHealth.isEmpty || hasHistory {
+                HStack(spacing:8) {
+                    if let first=health.first {
+                        Button {actions.bridge()} label: {
+                            HStack(spacing:8) {
+                                Image(systemName:"info.circle").frame(width:PanelGrid.slot)
+                                Text(health.allSatisfy{$0.contains("辅助功能") && $0.contains("授权")} ? "辅助功能待授权":first).lineLimit(1)
+                            }
+                        }.help(health.joined(separator:"\n"))
+                    }
+                    if !live.musicHealth.isEmpty {
+                        Button(live.musicHealth=="连接音乐状态" ? "连接音乐":live.musicHealth) {
+                            if live.musicHealth=="连接音乐状态" {live.connectMusic()} else {live.refresh()}
+                        }.lineLimit(1).help(live.musicHealth)
+                    }
                     Spacer(minLength:4)
-                    if !m.messages.isEmpty {Text("\(m.messages.count) 条").monospacedDigit()}
-                }.font(.system(size:10)).foregroundStyle(.secondary)
-                if m.hasActivity { activity }
-                if live.music != nil || !live.meetings.isEmpty || !live.musicHealth.isEmpty || !live.meetingHealth.isEmpty {LiveActivityView(watcher:live)}
+                    taskHistory
+                }.buttonStyle(QuietButton()).font(.system(size:10)).foregroundStyle(.secondary)
+                    .frame(height:24).padding(.horizontal,12)
+            }
+        }
+    }
+    var notificationContent:some View {
+        VStack(spacing:8) {
+                notificationOverview
+                if m.plan != nil || !taskClients.isEmpty || m.fraction != nil || (!m.task.isEmpty && (m.deadline != nil || m.paused != nil)) {activity}
+                if live.music != nil || !live.meetings.isEmpty {LiveActivityView(watcher:live,showsHealth:false)}
                 if !converter.pending.isEmpty {
-                    VStack(spacing:10) {
+                    VStack(spacing:8) {
                         ForEach(converter.pending) {job in
                             Button {
                                 converter.select(job.id)
                                 m.section = .conversion
                             } label: {
                                 HStack(spacing:8) {
-                                    Image(systemName:"arrow.triangle.2.circlepath").foregroundStyle(Color.cloudAccent).frame(width:PanelGrid.slot)
-                                    Text(job.source.lastPathComponent).lineLimit(1).truncationMode(.middle)
-                                    Spacer(minLength:4)
-                                    taskTag(job.status.rawValue+" · "+job.target.label)
-                                    Image(systemName:"chevron.right").font(.system(size:10,weight:.semibold)).foregroundStyle(Color.primary.opacity(0.5))
+                                    ActivityGlyph(size:16,active:m.expanded && job.status != .queued).frame(width:PanelGrid.slot)
+                                    VStack(alignment:.leading,spacing:4) {
+                                        HStack {
+                                            Text(job.source.lastPathComponent).font(.system(size:13,weight:.semibold)).lineLimit(1).truncationMode(.middle)
+                                            Spacer(minLength:4)
+                                        }
+                                        ActivityTrack(active:m.expanded && job.status != .queued)
+                                    }
+                                    taskTag(job.status.rawValue).frame(width:64,alignment:.trailing)
+                                    Text(job.target.label).font(RowTypography.detail).foregroundStyle(.secondary).fixedSize()
+                                    Image(systemName:"chevron.right").font(.system(size:10,weight:.regular)).foregroundStyle(.tertiary)
                                 }.frame(minHeight:38).contentShape(Rectangle())
-                            }.buttonStyle(QuietButton())
+                            }.buttonStyle(QuietButton()).modifier(NotificationRowStyle())
                         }
                     }.font(.system(size:12,weight:.medium)).padding(.leading,PanelGrid.inset).padding(.trailing,PanelGrid.trailing)
                 }
-                if !devices.connected.isEmpty {
-                    VStack(spacing:6) {
-                        ForEach(devices.connected) {device in
-                            DeviceBadge(device:device)
-                        }
-                    }.frame(maxWidth:.infinity,alignment:.leading)
-                }
                 if !m.visibleMessages.isEmpty {
-                    if Set(m.messages.map{$0.source.group}).count>1 {
-                        ScrollView(.horizontal) {
-                            HStack(spacing:16) {
-                                ForEach(Array(Set(m.messages.map{$0.source.group})).sorted(),id:\.self) {id in
-                                    let entry=m.messages.first{$0.source.group==id}
-                                    Button {m.notificationFocus=id} label:{Text((entry?.source.name ?? "通知")+" \(m.messages.filter{$0.source.group==id}.count)").foregroundStyle(m.visibleMessages.first?.source.group==id ? Color.cloudAccent:Color.secondary)}.buttonStyle(QuietButton())
-                                }
-                            }.font(.system(size:11))
-                        }.scrollIndicators(.hidden).frame(height:22)
-                    }
-                    heading
+                    let entries=m.visibleMessages.filter{query.isEmpty || $0.text.localizedCaseInsensitiveContains(query)}
                     VStack(spacing:8) {
-                        ForEach(m.visibleMessages){entry in
-                            row(entry).frame(height:56)
-                        }
+                        notificationFilters
+                        if entries.isEmpty {PanelEmptyState(title:"没有匹配的通知",height:72)}
+                        else {ForEach(entries){entry in row(entry).frame(minHeight:48)}}
                     }.padding(.leading,PanelGrid.inset).padding(.trailing,PanelGrid.trailing)
-                } else if !m.hasActivity && converter.pending.isEmpty && devices.connected.isEmpty && live.music==nil && live.meetings.isEmpty {
-                    VStack(spacing:9) {
-                        Image(systemName:"bell").font(.system(size:24,weight:.light)).foregroundStyle(Color.primary.opacity(0.4))
-                        Text("暂无通知").font(.system(size:12)).foregroundStyle(Color.primary.opacity(0.55))
-                    }.frame(maxWidth:.infinity).frame(height:82)
+                } else if !m.hasActivity && converter.pending.isEmpty && live.music==nil && live.meetings.isEmpty {
+                    PanelEmptyState(title:"暂无通知",symbol:"bell",height:56)
                 }
         }
     }
+    var notificationGroups:[String] {
+        var seen=Set<String>()
+        return m.messages.map{$0.source.group}.filter{seen.insert($0).inserted}
+    }
     var content:some View {
-        VStack(spacing:16) {
-            sections
-            if m.section == .conversion {ConversionView(store:converter,owner:flowPanel,interacting:Binding(get:{m.favoriteInteraction},set:{m.favoriteInteraction=$0}),dropping:m.dragTarget)}
-            else if m.section == .aesthetics {AestheticsView(store:aesthetics,owner:flowPanel,requestKeyboard:{NSApp.activate(ignoringOtherApps:true);flowPanel.makeKeyAndOrderFront(nil)},interacting:Binding(get:{m.favoriteInteraction},set:{m.favoriteInteraction=$0}),dropping:m.dragTarget)}
-            else if m.section == .favorites {FavoritesView(store:favorites,interacting:Binding(get:{m.favoriteInteraction},set:{m.favoriteInteraction=$0}),requestKeyboard:{NSApp.activate(ignoringOtherApps:true);flowPanel.makeKeyAndOrderFront(nil)},owner:flowPanel)}
+        VStack(spacing:8) {
+            sections.modifier(PanelEntrance(progress:reduce || m.expanded ? 1:0,stage:0))
+            Group {
+            if m.section == .conversion {ConversionView(store:converter,owner:flowPanel,interacting:Binding(get:{m.favoriteInteraction},set:{m.favoriteInteraction=$0}),dropping:m.dragTarget,query:query,keepVisible:{m.receivedContent(.conversion)})}
+            else if m.section == .aesthetics {AestheticsView(store:aesthetics,owner:flowPanel,requestKeyboard:{NSApp.activate(ignoringOtherApps:true);flowPanel.makeKeyAndOrderFront(nil)},interacting:Binding(get:{m.favoriteInteraction},set:{m.favoriteInteraction=$0}),dropping:m.dragTarget,active:m.expanded,search:query,command:$aestheticAction)}
+            else if m.section == .favorites {FavoritesView(store:favorites,interacting:Binding(get:{m.favoriteInteraction},set:{m.favoriteInteraction=$0}),requestKeyboard:{NSApp.activate(ignoringOtherApps:true);flowPanel.makeKeyAndOrderFront(nil)},owner:flowPanel,query:query)}
             else if m.shelf {shelfContent}
-            else {CompactScrollView {notificationContent}}
-            footer
-        }.padding(.horizontal,24).padding(.top,16).padding(.bottom,20)
-        .animation(motion,value:m.messages.count)
-        .animation(motion,value:m.hasActivity)
-        .animation(motion,value:m.files.count)
+            else {
+                VStack(spacing:12) {
+                    if !devices.connected.isEmpty {
+                        CompactScrollView(maximumHeight:92) {
+                            VStack(spacing:8) {ForEach(devices.connected) {device in DeviceBadge(device:device)}}
+                        }
+                    }
+                    CompactScrollView(maximumHeight:devices.connected.isEmpty ? 240:208) {notificationContent}
+                }
+            }
+            }.modifier(PanelEntrance(progress:reduce || m.expanded ? 1:0,stage:1))
+            captureTools.modifier(PanelEntrance(progress:reduce || m.expanded ? 1:0,stage:2))
+        }.padding(PanelGeometry.inset)
+        .animation(.easeOut(duration:0.18),value:m.messages.count)
+        .animation(.easeOut(duration:0.18),value:m.hasActivity)
+        .animation(.easeOut(duration:0.18),value:m.files.count)
     }
     func resizeEdge(_ leading:Bool)->some View {
         Color.clear.frame(width:8).contentShape(Rectangle())
@@ -1406,42 +2029,38 @@ struct Cloud:View {
             .help("拖动调整宽度")
     }
     var body:some View {
-        let width=m.expanded ? m.contentWidth:m.previewWidth
         let showingDevice=connections.current != nil && !m.expanded && !m.banner
+        let showing=m.expanded || m.banner || showingDevice
+        let width=m.expanded ? m.contentWidth:(showing ? m.previewWidth:m.triggerWidth)
+        let height=m.expanded ? expandedHeight:(showingDevice ? DevicePresentation.height:(m.banner ? 44:8))
         ZStack(alignment:.top) {
             Color.clear
             // One surface stays alive through banner, expansion and rapid reversals.
             ZStack(alignment:.top) {
                 content.frame(width:m.contentWidth).fixedSize(horizontal:false,vertical:true)
-                    .onGeometryChange(for:CGFloat.self){$0.size.height} action:{expandedHeight=$0}
                     .opacity(m.expanded ? 1:0)
-                    .blur(radius:reduce || m.expanded ? 0:3)
-                    .offset(y:reduce || m.expanded ? 0:6)
+                    .onGeometryChange(for:CGFloat.self){$0.size.height} action:{expandedHeight=$0}
                     .allowsHitTesting(m.expanded)
                     .accessibilityHidden(!m.expanded)
-                if showingDevice,let event=connections.current {
-                    Button {Source(.bluetooth).open(event.device.name)} label:{
-                        DeviceConnectionView(event:event).frame(width:m.previewWidth)
-                    }.buttonStyle(.plain).id(event.id)
-                } else if let e=m.preview {
+                if let e=m.preview {
                     Button {e.source.open(e.text,details:e.details,notificationApp:e.notificationKey?.bundleIdentifier)} label:{
-                        HStack(spacing:8) {
-                            SourceIcon(source:e.source,size:20)
-                            Text(e.text).font(.system(size:12,weight:.medium)).lineLimit(1).truncationMode(.tail)
-                            Spacer(minLength:0)
-                            Image(systemName:"chevron.right").font(.system(size:9,weight:.semibold)).foregroundStyle(.secondary)
-                        }.padding(.horizontal,16).padding(.top,8).frame(width:m.previewWidth,height:44)
+                        NoticeLabel(entry:e).frame(width:m.previewWidth)
                     }.buttonStyle(.plain)
-                        .opacity(m.expanded ? 0:1).allowsHitTesting(!m.expanded && m.banner)
+                        .opacity(m.expanded || !m.banner ? 0:1)
+                        .animation(nil,value:showingDevice)
+                        .allowsHitTesting(!m.expanded && m.banner)
                         .accessibilityHidden(m.expanded || !m.banner)
                 }
-            }.frame(width:width,height:m.expanded ? expandedHeight:(showingDevice ? DevicePresentation.height:44),alignment:.top)
-                .modifier(LiquidSurface(neckWidth:m.neckWidth))
+                DeviceConnectionPopup(event:connections.current,visible:showingDevice,obscured:m.expanded || m.banner) {event in
+                    Source(.bluetooth).open(event.device.name)
+                }.frame(width:m.previewWidth)
+            }.frame(width:width,height:height,alignment:.top)
+                .modifier(LiquidSurface(neckWidth:m.neckWidth,cornerRadius:PanelGeometry.outerRadius))
                 .overlay(alignment:.leading){if m.expanded {resizeEdge(true)}}
                 .overlay(alignment:.trailing){if m.expanded {resizeEdge(false)}}
-                .onGeometryChange(for:CGFloat.self){$0.size.height} action:{m.surfaceHeight=$0}
-                .onDrop(of:[UTType.fileURL.identifier,UTType.url.identifier,UTType.plainText.identifier,UTType.image.identifier],delegate:FileDrop(m:m))
-                .modifier(NotchSlide(progress:reduce ? 1:(m.expanded || m.banner || showingDevice ? 1:0),collapsedWidth:m.triggerWidth,expandedWidth:width))
+                .onChange(of:height,initial:true){_,new in m.surfaceHeight=new}
+                .onDrop(of:[UTType.fileURL.identifier,UTType.url.identifier,UTType.plainText.identifier,UTType.image.identifier,UTType.html.identifier],delegate:FileDrop(m:m))
+                .modifier(NotchSlide(progress:reduce ? 1:(showing ? 1:0),retreat:m.bar+8))
                 .opacity(reduce && !m.expanded && !m.banner && !showingDevice ? 0:1)
                 .allowsHitTesting(m.expanded || m.banner || showingDevice)
                 .accessibilityHidden(!m.expanded && !m.banner && !showingDevice)
@@ -1451,11 +2070,16 @@ struct Cloud:View {
         .clipped()
         .animation(motion,value:m.expanded)
         .animation(motion,value:m.banner)
-        .animation(motion,value:connections.current?.id)
-        .animation(reduce ? .easeOut(duration:0.12):.spring(response:0.42,dampingFraction:0.72),value:expandedHeight)
+        .animation(reduce ? .easeOut(duration:0.14):.spring(response:0.46,dampingFraction:0.86),value:connections.current?.id)
+        .animation(.easeOut(duration:reduce ? 0.12:0.18),value:expandedHeight)
         .animation(reduce || m.resizing ? nil:motion,value:m.contentWidth)
         .onChange(of:m.contentWidth){positionPanel()}
-        .onChange(of:m.expanded){if !m.expanded {m.favoriteInteraction=false;flowPanel.resignKey()}}
+        .onChange(of:m.expanded){if !m.expanded {m.favoriteInteraction=false;m.searchInteraction=false;searching=false;flowPanel.resignKey()}}
+        .onChange(of:m.section){query="";searching=false}
+        .onChange(of:searching){if searching {NSApp.activate(ignoringOtherApps:true);flowPanel.makeKeyAndOrderFront(nil)};m.searchInteraction=searching}
+        .onReceive(NotificationCenter.default.publisher(for:NSMenu.didBeginTrackingNotification)){_ in m.popupTracking=true}
+        .onReceive(NotificationCenter.default.publisher(for:NSMenu.didEndTrackingNotification)){_ in m.popupTracking=false}
+        .onExitCommand {fold()}
         .onAppear {flowPanel.appearance=NSAppearance(named:lightAppearance ? .aqua:.darkAqua)}
         .onChange(of:lightAppearance) {flowPanel.appearance=NSAppearance(named:lightAppearance ? .aqua:.darkAqua)}
         .environment(\.colorScheme,lightAppearance ? .light:.dark)
@@ -1476,7 +2100,7 @@ struct Cloud:View {
 struct FileDrop:DropDelegate {
     let m:Monitor
     func validateDrop(info:DropInfo)->Bool {
-        !m.busy && !dialogActive && info.hasItemsConforming(to:m.section == .conversion ? [UTType.fileURL.identifier]:[UTType.fileURL.identifier,UTType.url.identifier,UTType.plainText.identifier,UTType.image.identifier])
+        !m.busy && !dialogActive && info.hasItemsConforming(to:m.section == .conversion ? [UTType.fileURL.identifier]:[UTType.fileURL.identifier,UTType.url.identifier,UTType.plainText.identifier,UTType.image.identifier,UTType.html.identifier])
     }
     func dropEntered(info:DropInfo) {
         let files=info.hasItemsConforming(to:[UTType.fileURL.identifier])
@@ -1490,7 +2114,7 @@ struct FileDrop:DropDelegate {
     func performDrop(info:DropInfo)->Bool {
         m.dragTarget=false
         guard validateDrop(info:info) else {return false}
-        if m.section == .aesthetics,!info.hasItemsConforming(to:[UTType.fileURL.identifier,UTType.url.identifier,UTType.plainText.identifier]),info.hasItemsConforming(to:[UTType.image.identifier]) {
+        if m.section == .aesthetics,!info.hasItemsConforming(to:[UTType.fileURL.identifier]),info.hasItemsConforming(to:[UTType.image.identifier]) {
             let providers=info.itemProviders(for:[UTType.image.identifier])
             for provider in providers.prefix(8) {
                 guard let type=provider.registeredTypeIdentifiers.first(where:{UTType($0)?.conforms(to:.image)==true}) else {continue}
@@ -1502,14 +2126,18 @@ struct FileDrop:DropDelegate {
         }
         if !info.hasItemsConforming(to:[UTType.fileURL.identifier]) {
             let collectingImages=m.section == .aesthetics
-            let providers=info.itemProviders(for:[UTType.url.identifier,UTType.plainText.identifier])
+            let providers=info.itemProviders(for:[UTType.url.identifier,UTType.plainText.identifier,UTType.html.identifier])
             for provider in providers.prefix(8) {
                 let type=provider.hasItemConformingToTypeIdentifier(UTType.url.identifier) ? UTType.url.identifier:UTType.plainText.identifier
                 provider.loadItem(forTypeIdentifier:type,options:nil) {item,_ in
                     let text=(item as? URL)?.absoluteString ?? (item as? String) ?? (item as? Data).flatMap{String(data:$0,encoding:.utf8)}
-                    DispatchQueue.main.async {
-                        if let text {if collectingImages {aestheticStore.add(text)} else {_ = favoriteStore.add(text)}}
-                        else {if collectingImages {aestheticStore.feedback="未能读取图片链接"} else {favoriteStore.feedback="未能读取内容，请粘贴后收藏"}}
+                    if provider.hasItemConformingToTypeIdentifier(UTType.html.identifier) {
+                        provider.loadItem(forTypeIdentifier:UTType.html.identifier,options:nil) {item,_ in
+                            let html=(item as? String) ?? (item as? Data).flatMap{String(data:$0,encoding:.utf8)}
+                            DispatchQueue.main.async {receive(text,html:html,collectingImages:collectingImages)}
+                        }
+                    } else {
+                        DispatchQueue.main.async {receive(text,collectingImages:collectingImages)}
                     }
                 }
             }
@@ -1533,6 +2161,17 @@ struct FileDrop:DropDelegate {
         }
         return !providers.isEmpty
     }
+    private func receive(_ text:String?,html:String?=nil,collectingImages:Bool) {
+        let link=text.flatMap{FavoriteParser.input($0)?.url}
+        if let html,let image=ImageCollection.droppedImage(html) {
+            m.section = .aesthetics
+            _ = aestheticStore.add(url:link ?? image,image:image)
+        } else if collectingImages || link.map({ImageCollection.isImageURL($0) || ImageCollection.isImagePage($0)}) == true {
+            m.section = .aesthetics
+            if let text {aestheticStore.add(text)} else {aestheticStore.feedback="未能读取图片链接"}
+        } else if let text {_ = favoriteStore.add(text)}
+        else {favoriteStore.feedback="未能读取内容，请粘贴后收藏"}
+    }
 }
 final class MenuActions: NSObject {
     @objc func bridge() {
@@ -1542,7 +2181,7 @@ final class MenuActions: NSObject {
         let hasAccess=AXIsProcessTrusted()
         let connected=model.linked && hasAccess
         dialog.messageText = connected ? "管理通知和任务" : "连接通知与任务状态"
-        dialog.informativeText = "开启辅助功能后，可读取微信、飞书等应用的系统横幅，以及 TRAE / Codex / ChatGPT 的任务按钮状态。真实步骤需由任务上报，内容仅保存在本机。"
+        dialog.informativeText = "读取客户端提供的任务列表和步骤，以及微信、飞书的系统横幅。内容仅保存在本机；未提供的步骤和状态不会推算。"
         dialog.addButton(withTitle:connected ? "断开连接":(model.linked ? "打开辅助功能设置":"开启并检查权限"))
         dialog.addButton(withTitle:"取消")
         if model.linked && !AXIsProcessTrusted(){dialog.addButton(withTitle:"断开连接")}
@@ -1558,13 +2197,14 @@ final class MenuActions: NSObject {
                 let url=URL(string:"x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility") {
                 NSWorkspace.shared.open(url)
             }
-        } else { model.messages=[];model.notificationFocus=nil;model.pendingVisit=nil;model.banner=false;model.signal = .checking;noticeStream=NotificationStream() }
+        } else { model.notificationFocus=nil;model.pendingVisit=nil;model.banner=false;model.signal = .checking;model.automaticTasks=[];model.taskHealth="";noticeStream=NotificationStream() }
     }
     @objc func hitNotch(){
         let r=hitPanel.frame
         if let event=NSApp.currentEvent, event.type == .leftMouseUp,
            NSEvent.mouseLocation.x<r.minX+50 {
-            if model.showingAppNotice,let notice=model.preview {
+            if screenRecorder.active {screenRecorder.stop();return}
+            if model.showingAppNotice && model.banner && !model.hasOngoingActivity && !conversionStore.busy,let notice=model.preview {
                 notice.source.open(notice.text,details:notice.details,notificationApp:notice.notificationKey?.bundleIdentifier)
                 return
             }
@@ -1576,6 +2216,7 @@ final class MenuActions: NSObject {
                 Source(report.plan.destination,"list.bullet").open(report.plan.title,details:report.plan.summary)
                 return
             }
+            if model.chat,let task=model.automaticTasks.first(where:{$0.status == .active}) {Source(task.destination).open(task.title,details:task.summary);return}
             if model.chat,let client=model.clients.first(where:{$0.signal == .active}) {Source(.application(client.id)).open(client.name);return}
             if model.fraction != nil {
                 model.activeSource.open(model.title,details:model.title+" · "+model.detail)
@@ -1606,33 +2247,45 @@ final class MenuActions: NSObject {
         hidden=false
         fold()
         showPanel()
-        model.alert("流体云 · 横幅展示测试",Source(.detail,"bell.fill"),"此测试仅验证浮窗显示，不代表已收到第三方通知。",ephemeral:true)
+        model.alert("流体云 · 横幅展示测试",Source(.detail,"bell.fill"),"此测试仅验证浮窗显示，不代表已收到第三方通知。",ephemeral:true,record:false)
     }
-    @objc func previewHeadphones() {
+    @objc func previewBluetooth(_ sender:NSMenuItem) {
         hidden=false
         fold()
         showPanel()
-        devicePresentation.enqueue(ConnectedDevice(id:"preview",name:"耳机动效预览",symbol:"airpodspro"),connected:true,preview:true)
+        let device=deviceWatcher.connected.first ?? ConnectedDevice(id:"preview",name:"AirPods Pro",symbol:"airpodspro")
+        devicePresentation.enqueue(device,connected:sender.tag != 2,preview:true)
     }
     @objc func shot() { capture(false) }
     @objc func movie() { capture(true) }
+    @objc func selectedMovie() {capture(true,selection:true)}
 }
 let actions = MenuActions()
 let status = NSStatusBar.system.statusItem(withLength:NSStatusItem.squareLength)
 status.button?.image = NSImage(systemSymbolName:"capsule.fill",accessibilityDescription:"FlowCloud")
 let menu = NSMenu()
-for (name,selector) in [("显示或隐藏浮窗",#selector(MenuActions.togglePanel)),("选区截图",#selector(MenuActions.shot)),("选区录屏",#selector(MenuActions.movie))] {
+for (name,selector) in [("显示或隐藏浮窗",#selector(MenuActions.togglePanel)),("选区截图",#selector(MenuActions.shot))] {
     menu.addItem(withTitle:name,action:selector,keyEquivalent:"").target = actions
 }
+let recordingMenuItem=menu.addItem(withTitle:"录屏",action:#selector(MenuActions.movie),keyEquivalent:"")
+recordingMenuItem.target=actions
+menu.addItem(withTitle:"选区录屏",action:#selector(MenuActions.selectedMovie),keyEquivalent:"").target=actions
 menu.addItem(.separator())
 menu.addItem(withTitle:"退出 FlowCloud",action:#selector(NSApplication.terminate(_:)),keyEquivalent:"q")
 menu.insertItem(noticeStatus,at:0)
 menu.insertItem(withTitle:"管理通知连接…",action:#selector(MenuActions.bridge),keyEquivalent:"",at:1).target=actions
 menu.insertItem(withTitle:"测试刘海横幅",action:#selector(MenuActions.testNotice),keyEquivalent:"",at:2).target=actions
-menu.insertItem(withTitle:"预览耳机动效",action:#selector(MenuActions.previewHeadphones),keyEquivalent:"",at:3).target=actions
+menu.insertItem(withTitle:"预览蓝牙连接动效",action:#selector(MenuActions.previewBluetooth(_:)),keyEquivalent:"",at:3).target=actions
+let disconnectionPreview=NSMenuItem(title:"预览蓝牙断开动效",action:#selector(MenuActions.previewBluetooth(_:)),keyEquivalent:"")
+disconnectionPreview.tag=2;disconnectionPreview.target=actions
+menu.insertItem(disconnectionPreview,at:4)
 status.menu = menu
 updateBanners()
-Timer.scheduledTimer(withTimeInterval:0.4,repeats:true){_ in updateBanners()}
+Timer.scheduledTimer(withTimeInterval:0.4,repeats:true){_ in
+    updateBanners()
+    recordingMenuItem.title=screenRecorder.active ? "停止录屏 · "+screenRecorder.clock:"录屏"
+}
+NSApp.delegate=screenRecorder
 try? FileManager.default.createDirectory(at:folder,withIntermediateDirectories:true)
 model.refresh()
 // A completed job on disk is not a new notification after relaunch.
@@ -1659,7 +2312,7 @@ hitPanel.collectionBehavior=flowPanel.collectionBehavior
 hitPanel.level=NSWindow.Level(rawValue:flowPanel.level.rawValue+1)
 let trigger=Trigger(title:"",target:actions,action:#selector(MenuActions.hitNotch))
 trigger.isBordered=false
-trigger.registerForDraggedTypes([.fileURL,.URL,.string])
+trigger.registerForDraggedTypes([.fileURL,.URL,.string,.html,.png,.tiff])
 trigger.setAccessibilityLabel("流体云 · 悬停或点按展开")
 let wingHost=NSHostingView(rootView:Wing(m:model))
 wingHost.sizingOptions=[]
@@ -1701,16 +2354,19 @@ NSWorkspace.shared.notificationCenter.addObserver(forName:NSWorkspace.didLaunchA
     noticeSources=notificationSources()
 }
 let taskReports=TaskReports {reports,completed in
-    if model.reportedTasks != reports {model.reportedTasks=reports}
-    for task in completed {model.alert(task.client+" · "+task.plan.title+" 已完成",Source(task.plan.destination,"checkmark.circle"),task.plan.summary)}
+    model.receiveReports(reports,completed:completed)
 }
 model.onTaskDismiss={taskReports.dismiss($0)}
 Timer.scheduledTimer(withTimeInterval:1,repeats:true){_ in model.refresh(); updateLinks();taskReports.scan() }
+downloadShelf?.refresh()
+let downloadTimer=Timer(timeInterval:2,repeats:true){_ in downloadShelf?.refresh()}
+RunLoop.main.add(downloadTimer,forMode:.common)
 liveActivities.refresh()
 let liveTimer=Timer(timeInterval:2,repeats:true){_ in liveActivities.refresh()}
 RunLoop.main.add(liveTimer,forMode:.common)
 deviceWatcher.onChange={device,connected in
     devicePresentation.enqueue(device,connected:connected)
+    model.alert(device.name+(connected ? " 已连接":" 已断开"),Source(.bluetooth,device.symbol),device.batteryLabel,capsule:false)
 }
 deviceWatcher.refresh()
 let deviceTimer=Timer(timeInterval:2,repeats:true){_ in deviceWatcher.refresh()}
@@ -1722,4 +2378,7 @@ RunLoop.main.add(trackingTimer,forMode:.common)
 hoverContext.refresh()
 let contextTimer=Timer(timeInterval:0.15,repeats:true){_ in hoverContext.refresh()}
 RunLoop.main.add(contextTimer,forMode:.common)
+let outsideClick=NSEvent.addGlobalMonitorForEvents(matching:.leftMouseDown){_ in
+    if model.expanded && !dialogActive && !model.popupTracking {fold()}
+}
 app.run()
