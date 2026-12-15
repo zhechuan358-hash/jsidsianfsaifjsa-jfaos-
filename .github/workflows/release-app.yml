@@ -1,0 +1,122 @@
+name: FlowCloud 自动更新发布
+
+on:
+  push:
+    branches: [main]
+    paths: ['FlowCloud/**', 'scripts/verify_update.swift', 'scripts/validate_appcast.py', 'scripts/release.command', '.github/workflows/release-app.yml']
+  pull_request:
+    paths: ['FlowCloud/**', 'scripts/verify_update.swift', 'scripts/validate_appcast.py', 'scripts/release.command', '.github/workflows/release-app.yml']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: flowcloud-release
+  cancel-in-progress: false
+
+jobs:
+  check:
+    name: 构建与更新链路验证
+    runs-on: macos-26
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: 准备依赖与构建
+        working-directory: FlowCloud
+        run: |
+          bash OfficeConversion/prepare.command
+          BUILD_ONLY=1 bash build.command
+      - name: 验证更新、通知、任务和录屏
+        working-directory: FlowCloud
+        run: |
+          bash Tests/check-updates.command
+          bash Tests/check-notifications.command
+          bash Tests/check-automatic-tasks.command
+          bash Tests/check-recording.command
+      - name: 校验文档
+        run: |
+          /usr/bin/python3 -m unittest discover -s scripts/tests -v
+          /usr/bin/python3 scripts/sync_docs.py --check
+      - name: 发布配置状态
+        env:
+          ENABLED: ${{ vars.FLOWCLOUD_RELEASE_ENABLED }}
+        run: |
+          if [[ "$ENABLED" != true ]]; then
+            echo '构建已验证；Developer ID、公证和 Sparkle 密钥配置完成后，设置 FLOWCLOUD_RELEASE_ENABLED=true 开启正式发布。' >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+  release:
+    name: 签名、公证并发布更新
+    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request' && vars.FLOWCLOUD_RELEASE_ENABLED == 'true'
+    needs: check
+    runs-on: macos-26
+    timeout-minutes: 60
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: 导入 Developer ID 证书
+        env:
+          CERTIFICATE: ${{ secrets.MACOS_CERTIFICATE_P12_BASE64 }}
+          CERTIFICATE_PASSWORD: ${{ secrets.MACOS_CERTIFICATE_PASSWORD }}
+        run: |
+          set -euo pipefail
+          umask 077
+          [[ -n "$CERTIFICATE" && -n "$CERTIFICATE_PASSWORD" ]]
+          certificate="$RUNNER_TEMP/flowcloud-certificate.p12"
+          keychain="$RUNNER_TEMP/flowcloud-signing.keychain-db"
+          keychain_password=$(openssl rand -hex 24)
+          echo "::add-mask::$keychain_password"
+          printf '%s' "$CERTIFICATE" | base64 -D > "$certificate"
+          security create-keychain -p "$keychain_password" "$keychain"
+          security set-keychain-settings -lut 7200 "$keychain"
+          security unlock-keychain -p "$keychain_password" "$keychain"
+          security import "$certificate" -k "$keychain" -P "$CERTIFICATE_PASSWORD" -T /usr/bin/codesign
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$keychain_password" "$keychain" >/dev/null
+          security list-keychains -d user -s "$keychain" "$HOME/Library/Keychains/login.keychain-db"
+          identity=$(security find-identity -v -p codesigning "$keychain" | /usr/bin/python3 -c 'import sys; names=[line.split(chr(34))[1] for line in sys.stdin if chr(34)+"Developer ID Application:" in line]; assert len(names)==1,"需要一个有效的 Developer ID Application 证书"; print(names[0])')
+          echo "CODESIGN_IDENTITY=$identity" >> "$GITHUB_ENV"
+      - name: 分配递增构建号
+        run: |
+          echo "APP_BUILD=$((GITHUB_RUN_NUMBER + 1))" >> "$GITHUB_ENV"
+          source FlowCloud/version.env
+          echo "RELEASE_TAG=v$APP_VERSION-build.$((GITHUB_RUN_NUMBER + 1))" >> "$GITHUB_ENV"
+      - name: 构建正式应用
+        working-directory: FlowCloud
+        run: |
+          [[ "$(uname -m)" == arm64 ]]
+          bash OfficeConversion/prepare.command
+          BUILD_ONLY=1 bash build.command
+      - name: 公证、签名更新包与校验
+        env:
+          SPARKLE_PRIVATE_KEY: ${{ secrets.SPARKLE_PRIVATE_KEY }}
+          APPLE_API_KEY_P8: ${{ secrets.APPLE_API_KEY_P8 }}
+          APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
+          APPLE_API_ISSUER_ID: ${{ secrets.APPLE_API_ISSUER_ID }}
+        run: bash scripts/release.command "$RELEASE_TAG" "$RUNNER_TEMP/flowcloud-release"
+      - name: 发布完整更新
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          if draft=$(gh release view "$RELEASE_TAG" --json isDraft --jq .isDraft 2>/dev/null); then
+            if [[ "$draft" != true ]]; then
+              echo '该构建已经发布，保留现有发布资源。'
+              exit 0
+            fi
+          else
+            gh release create "$RELEASE_TAG" --draft --target "$GITHUB_SHA" \
+              --title "FlowCloud $RELEASE_TAG" --notes "macOS 26+ / Apple Silicon。首次安装下载 install.zip；已安装 Sparkle 版本可自动更新。源码提交：$GITHUB_SHA"
+          fi
+          gh release upload "$RELEASE_TAG" "$RUNNER_TEMP/flowcloud-release/"* --clobber
+          gh release edit "$RELEASE_TAG" --draft=false --latest
+      - name: 清理临时证书
+        if: always()
+        run: |
+          if [[ -f "$RUNNER_TEMP/flowcloud-signing.keychain-db" ]]; then security delete-keychain "$RUNNER_TEMP/flowcloud-signing.keychain-db"; fi
+          rm -f "$RUNNER_TEMP/flowcloud-certificate.p12"

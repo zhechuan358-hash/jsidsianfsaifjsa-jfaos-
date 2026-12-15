@@ -16,6 +16,10 @@
 
 [查看自动更新运行结果](https://github.com/zhechuan358-hash/jsidsianfsaifjsa-jfaos-/actions/workflows/sync-docs.yml)
 
+{% if app_updates %}
+**应用自动更新已接入 Sparkle {{ sparkle_version }}。** 首次安装含 Sparkle 的版本后，默认每 {{ update_interval_hours }} 小时检查已发布的更新，后台下载并在正常退出时安装；菜单栏可检查更新或关闭自动更新。正式发布需配置 Developer ID 签名、公证与更新签名密钥，见 [Sparkle 发布配置](docs/Sparkle自动更新.md)。配置完成并发布首个 Release 前，代码推送不会更新其他电脑上的应用。
+
+{% endif %}
 ## 把链接发给智能体安装
 
 仓库地址：

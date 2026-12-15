@@ -107,6 +107,7 @@ def source_values(root):
         "queued_notifications": "pendingBanners" in main,
         "notification_history": "notification-history.json" in main,
         "browser_hover": bool(re.search(r"var allowed\s*:\s*Bool\s*\{\s*!overview\s*\}", hover)),
+        "app_updates": "AppUpdater.swift" in build,
     }
     if not flags["browser_hover"] and not re.search(r"var allowed\s*:\s*Bool\s*\{\s*!browser\s*&&\s*!overview\s*\}", hover):
         raise DocumentationError("悬停策略出现新表达式，请核对交互说明")
@@ -146,11 +147,19 @@ def source_values(root):
     if flags["groups"]:
         values["groups_limit"] = str(number(r"grouping\.groups\.count\s*<\s*(\d+)", aesthetics, "分组上限"))
         values["group_name_limit"] = str(number(r"name\.count\s*<=\s*(\d+)", aesthetics, "分组名称"))
+    if flags["app_updates"]:
+        read("AppUpdater.swift")
+        preparation = read("Sparkle/prepare.command")
+        version = read("version.env")
+        values["sparkle_version"] = capture(r"(?m)^version=([0-9.]+)$", preparation, "Sparkle 版本")
+        values["app_version"] = capture(r"(?m)^APP_VERSION=([0-9.]+)$", version, "应用版本")
+        values["update_feed_url"] = capture(r"<key>SUFeedURL</key>\s*<string>([^<]+)</string>", build, "更新订阅地址")
+        values["update_interval_hours"] = "{:g}".format(number(r"<key>SUScheduledCheckInterval</key>\s*<integer>(\d+)</integer>", build, "更新检查间隔") / 3600)
     source_data = "\n".join(name + "\n" + consumed[name] for name in sorted(consumed))
     values["source_digest"] = hashlib.sha256(source_data.encode("utf-8")).hexdigest()[:12]
-    modules = [("自动下载暂存", "download_shelf"), ("结构化自动任务读取", "automatic_tasks"), ("图片 / 文件压缩", "compression"), ("审美图片分组", "groups")]
+    modules = [("自动下载暂存", "download_shelf"), ("结构化自动任务读取", "automatic_tasks"), ("图片 / 文件压缩", "compression"), ("审美图片分组", "groups"), ("应用自动更新（Sparkle）", "app_updates")]
     values["module_table"] = "\n".join(["| 可选能力 | 当前源码 |", "| --- | --- |"] + ["| {} | {} |".format(label, "已接入" if flags[flag] else "未接入") for label, flag in modules])
-    available_tests = ["check-conversion.command", "check-compression.command", "check-office-engine.command", "check-download-shelf.command", "check-automatic-tasks.command", "check-notifications.command", "check-favorites.command"]
+    available_tests = ["check-conversion.command", "check-compression.command", "check-office-engine.command", "check-download-shelf.command", "check-automatic-tasks.command", "check-notifications.command", "check-favorites.command", "check-updates.command"]
     values["developer_checks"] = "\n".join("bash Tests/" + name for name in available_tests if (root / "FlowCloud/Tests" / name).is_file())
     values["browser_checks"] = "\n".join("node Tests/" + name for name in ["check-browser-extension.js", "check-image-site.js"] if (root / "FlowCloud/Tests" / name).is_file())
     return values, flags

@@ -22,6 +22,7 @@ class DocumentationIntegrationTests(unittest.TestCase):
         shutil.copytree(REPOSITORY / "docs/templates", self.root / "docs/templates")
         sources = ["main.swift", "ScreenRecorder.swift", "ConversionEngine.swift", "Conversion.swift", "Favorites.swift", "Aesthetics.swift", "PanelTheme.swift", "HoverContext.swift", "LiquidSurface.swift", "build.command", "OfficeConversion/requirements.txt", "OfficeConversion/prepare.command", "DownloadShelf.swift", "ClientTasks.swift", "CompressionEngine.swift"]
         sources += [str(path.relative_to(REPOSITORY / "FlowCloud")) for path in (REPOSITORY / "FlowCloud/Tests").glob("check-*") if path.is_file()]
+        sources += ["AppUpdater.swift", "Sparkle/prepare.command", "version.env"]
         for name in sources:
             path = REPOSITORY / "FlowCloud" / name
             if path.is_file():
@@ -62,6 +63,15 @@ class DocumentationIntegrationTests(unittest.TestCase):
             self.assertIn("| 图片 / 文件压缩 | 未接入 |", outputs[name])
             self.assertNotIn("JPEG 图片压缩", outputs[name])
             self.assertNotIn("### 5.2 自动下载暂存\n\n- 首次启动", outputs[name])
+
+    def test_updater_config_reaches_generated_documents(self):
+        source = self.root / "FlowCloud/build.command"
+        source.write_text(source.read_text().replace("<integer>3600</integer>", "<integer>7200</integer>"), encoding="utf-8")
+        outputs = SYNC.generate(self.root)
+        for name in ["README.md", "docs/功能说明.md", "docs/安装指南.md"]:
+            self.assertIn("每 2 小时", outputs[name])
+        source.write_text(source.read_text().replace("AppUpdater.swift", ""), encoding="utf-8")
+        self.assertIn("| 应用自动更新（Sparkle） | 未接入 |", SYNC.generate(self.root)["docs/功能说明.md"])
 
     def test_check_and_repeated_generation_are_idempotent(self):
         self.assertNotEqual(self.run_sync("--check").returncode, 0)

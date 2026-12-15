@@ -2271,6 +2271,12 @@ let recordingMenuItem=menu.addItem(withTitle:"录屏",action:#selector(MenuActio
 recordingMenuItem.target=actions
 menu.addItem(withTitle:"选区录屏",action:#selector(MenuActions.selectedMovie),keyEquivalent:"").target=actions
 menu.addItem(.separator())
+let appUpdater = MainActor.assumeIsolated {
+    let updater = AppUpdater()
+    updater.addMenuItems(to: menu)
+    return updater
+}
+menu.addItem(.separator())
 menu.addItem(withTitle:"退出 FlowCloud",action:#selector(NSApplication.terminate(_:)),keyEquivalent:"q")
 menu.insertItem(noticeStatus,at:0)
 menu.insertItem(withTitle:"管理通知连接…",action:#selector(MenuActions.bridge),keyEquivalent:"",at:1).target=actions

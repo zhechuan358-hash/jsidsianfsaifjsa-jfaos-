@@ -16,6 +16,8 @@
 
 [查看自动更新运行结果](https://github.com/zhechuan358-hash/jsidsianfsaifjsa-jfaos-/actions/workflows/sync-docs.yml)
 
+**应用自动更新已接入 Sparkle 2.11.0。** 首次安装含 Sparkle 的版本后，默认每 1 小时检查已发布的更新，后台下载并在正常退出时安装；菜单栏可检查更新或关闭自动更新。正式发布需配置 Developer ID 签名、公证与更新签名密钥，见 [Sparkle 发布配置](docs/Sparkle自动更新.md)。配置完成并发布首个 Release 前，代码推送不会更新其他电脑上的应用。
+
 ## 把链接发给智能体安装
 
 仓库地址：
@@ -63,7 +65,7 @@ bash "安装网页收藏.command"
 
 ### 0. 当前源码范围（自动更新）
 
-源码核对指纹：`5c43f49c46d1`，用于核对参与文档生成的源码，不代替应用版本号。
+源码核对指纹：`d46c4194ef41`，用于核对参与文档生成的源码，不代替应用版本号。
 
 | 可选能力 | 当前源码 |
 | --- | --- |
@@ -71,6 +73,7 @@ bash "安装网页收藏.command"
 | 结构化自动任务读取 | 已接入 |
 | 图片 / 文件压缩 | 已接入 |
 | 审美图片分组 | 已接入 |
+| 应用自动更新（Sparkle） | 已接入 |
 
 每次向 `main` 推送相关源码或文档模板后，GitHub Actions 会更新本说明、安装指南和仓库首页。新增交互与新模块需更新模板及解析规则，见[自动更新说明](docs/自动更新说明.md)。
 
@@ -363,6 +366,14 @@ Safari 当前通过手动粘贴或拖入使用。网站按钮适配受页面版�
 
 直接录屏使用 macOS 原生录制接口，排除流体云自己的窗口，默认不录音。系统确认开始后，刘海和录屏按钮显示实际录制时长及停止入口；停止后显示“保存中”，视频写入完成才提示已保存。录制中退出应用会先停止并等待写完视频，不同时发起截图或另一段录制。截图及选区录屏期间隐藏浮窗。首次使用可能需要屏幕录制权限，未授权时按系统提示处理；授权等待不会显示为已在录制。快捷键占用时使用面板或菜单栏。截图临时 PNG 会清理，较早预览可能因内存限制移除；清空通知不会清空系统剪贴板。
 
+### 应用自动更新
+
+- 菜单栏「检查更新…」立即检查 GitHub Release；「自动更新」可开关后台检查、下载与安装，选择会保留到下次启动。
+- 默认每 1 小时检查一次。下载完成后由 Sparkle 在正常退出时安装；长时间不退出时可能提示安装，用户也可主动安装并重启。
+- 更新包在解压前必须通过应用内公钥的 Ed25519 签名校验。断网、没有新版本或校验失败时不会替换当前应用。
+- 只更新应用包，保留用户数据。首次需要安装含 Sparkle 的版本；此前的旧版无法凭代码推送自行获得更新能力。
+- 正式 Release 依赖签名、公证和发布配置；浏览器扩展目录、LibreOffice、系统权限不会随应用包自动更新。详见 [Sparkle 自动更新](docs/Sparkle自动更新.md)。
+
 ### 10. 数据保存与删除影响
 
 | 数据 | 位置 / 保存方式 | 删除或清除影响 |
@@ -516,6 +527,8 @@ fi
 
 #### 4.4 构建应用
 
+构建会下载并校验官方 Sparkle 2.11.0 框架，首次构建需联网。应用版本为 1.0.0，本地默认构建号为 1；正式发布由 CI 分配递增构建号。本地构建保留临时签名，正式安装包使用 Developer ID 签名并完成 Apple 公证。
+
 ```bash
 cd "$HOME/Developer/FlowCloud/FlowCloud"
 BUILD_ONLY=1 bash build.command
@@ -631,6 +644,7 @@ bash Tests/check-download-shelf.command
 bash Tests/check-automatic-tasks.command
 bash Tests/check-notifications.command
 bash Tests/check-favorites.command
+bash Tests/check-updates.command
 ```
 
 这些检查主要使用隔离样例；部分需已构建应用、Python 库或 LibreOffice。浏览器脚本检查另需 Node，但 **Node 不是主应用安装依赖**：
@@ -643,6 +657,16 @@ node Tests/check-image-site.js
 测试通过不代替目标电脑上的系统授权、真实通知、硬件和网站端到端验证。
 
 ### 8. 更新与回退
+
+#### Sparkle 自动更新（首次安装新版后）
+
+已安装含 Sparkle 的版本时，菜单栏提供「检查更新…」和「自动更新」。默认每 1 小时检查 GitHub 最新 Release，下载通过 Ed25519 校验的更新，在正常退出时安装。安装目录应可写，建议固定在 `~/Applications/FlowCloud.app`；不要直接从压缩包或只读位置运行。
+
+仓库更新需要先经过 CI 构建、Developer ID 签名、Apple 公证和发布，客户端才会收到更新。初次配置见 [Sparkle 自动更新](docs/Sparkle自动更新.md)。没有新版本、断网或签名失败时保留现有应用；手动检查可查看失败原因。
+
+已有不含 Sparkle 的旧版需要按下面的完整替换步骤升级一次。用户数据保持原位置；LibreOffice、手动加载的浏览器扩展及系统授权仍按各自流程维护。更新安装前完成转换等任务，录屏退出处理沿用原规则。
+
+自动更新订阅地址：`https://github.com/zhechuan358-hash/jsidsianfsaifjsa-jfaos-/releases/latest/download/appcast.xml`。正式发布的默认架构为 Apple Silicon / arm64，要求 macOS 26.0+；Intel 用户可在本机源码构建，后续需要兼容架构的 Release 才能自动更新。
 
 #### 8.1 获取更新
 
