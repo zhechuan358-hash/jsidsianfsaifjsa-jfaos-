@@ -238,9 +238,9 @@ final class Monitor: ObservableObject {
         catch {noticeHealth="通知记录保存失败"}
     }
     func pruneHistory(now:Date=Date()) {
-        let old=messages.count
+        guard messages.contains(where:{now.timeIntervalSince($0.time)>7*86400}) else {return}
         messages.removeAll{now.timeIntervalSince($0.time)>7*86400}
-        if old != messages.count {saveHistory()}
+        saveHistory()
     }
     @Published var expanded = false {didSet {if expanded {pendingBanners.removeAll()}}}
     @Published var section: PanelSection = .notifications
@@ -480,18 +480,22 @@ final class Monitor: ObservableObject {
         readPlan(now:now)
         let (level, ac) = battery()
         if power != "—" && ac != plugged { alert(ac ? "已接入电源" : "正在使用电池",Source(.battery,"bolt.fill",.primary)) }
-        power = level
-        plugged = ac
+        if power != level {power = level}
+        if plugged != ac {plugged = ac}
         if let next = ticks() {
             if let old = previous {
                 let delta = zip(next,old).map { Double($0 &- $1) }
                 let total = delta.reduce(0,+)
-                if total > 0 { cpu = "\(Int((100 - delta[2]*100/total).rounded()))%" }
+                if total > 0 {
+                    let value="\(Int((100 - delta[2]*100/total).rounded()))%"
+                    if cpu != value {cpu=value}
+                }
             }
             previous = next
         }
         if counter % 15 == 0, let bytes = try? folder.resourceValues(forKeys: [.volumeAvailableCapacityKey]).volumeAvailableCapacity {
-            disk = "\(bytes / 1000000000) GB"
+            let value="\(bytes / 1000000000) GB"
+            if disk != value {disk=value}
         }
         counter += 1
         if let raw = try? String(contentsOf: input, encoding: .utf8), raw != last {
@@ -507,16 +511,19 @@ final class Monitor: ObservableObject {
             } else if raw.hasPrefix("clear") { task = "" }
         }
         if let end = deadline, end <= now { deadline = nil; alert("专注完成",Source(.detail,"timer",.orange),"本次专注已完成 25 分钟。") }
-        fraction = nil
         expireBanner(now:now)
+        let nextTitle:String, nextDetail:String, nextFraction:Double?
         if !task.isEmpty {
-            title = task; detail = "\(percent)%"; fraction = Double(percent)/100
+            nextTitle=task;nextDetail="\(percent)%";nextFraction=Double(percent)/100
         } else if let left = paused ?? deadline?.timeIntervalSinceNow {
             let s = Int(ceil(left))
-            title = paused == nil ? "专注中" : "已暂停"
-            detail = String(format:"%02d:%02d",s/60,s%60)
-            fraction = 1-left/1500
-        } else { title = plugged ? "电源已连接" : "电池"; detail = power }
+            nextTitle=paused == nil ? "专注中" : "已暂停"
+            nextDetail=String(format:"%02d:%02d",s/60,s%60)
+            nextFraction=1-left/1500
+        } else {nextTitle=plugged ? "电源已连接" : "电池";nextDetail=power;nextFraction=nil}
+        if title != nextTitle {title=nextTitle}
+        if detail != nextDetail {detail=nextDetail}
+        if fraction != nextFraction {fraction=nextFraction}
     }
     func toggle() {
         if let end = deadline { paused = max(0,end.timeIntervalSinceNow); deadline = nil;alert("专注已暂停",Source(.detail,"pause.fill")) }
@@ -610,6 +617,9 @@ final class IslandPanel:NSPanel {
     var acceptsInput = false
     override var canBecomeKey: Bool { acceptsInput }
     override func constrainFrameRect(_ frameRect:NSRect,to screen:NSScreen?)->NSRect {frameRect}
+}
+final class PanelHostingView<Content:View>:NSHostingView<Content> {
+    override func acceptsFirstMouse(for event:NSEvent?)->Bool {true}
 }
 let flowPanel = IslandPanel(contentRect:.zero,styleMask:[.borderless,.nonactivatingPanel],backing:.buffered,defer:false)
 let hitPanel=IslandPanel(contentRect:.zero,styleMask:[.borderless,.nonactivatingPanel],backing:.buffered,defer:false)
@@ -733,6 +743,7 @@ func expand(_ show: Bool) {
     model.banner=false
     if !show {flowPanel.ignoresMouseEvents=true}
     if !show {model.resetSection();model.activityFocus=nil}
+    track()
 }
 func fold() {
     model.dragTarget=false
@@ -744,10 +755,10 @@ func track() {
     model.expireBanner()
     model.resetSection()
     devicePresentation.update(available:!model.expanded && !model.banner && !hoverContext.overview)
-    hitPanel.ignoresMouseEvents=hoverContext.overview
+    if hitPanel.ignoresMouseEvents != hoverContext.overview {hitPanel.ignoresMouseEvents=hoverContext.overview}
     if hoverContext.overview {
         if model.expanded {fold()}
-        flowPanel.ignoresMouseEvents=true
+        if !flowPanel.ignoresMouseEvents {flowPanel.ignoresMouseEvents=true}
         return
     }
     let p=NSEvent.mouseLocation, r=hitPanel.frame
@@ -756,7 +767,8 @@ func track() {
     let overBridge=HoverPolicy.bridge(p,frame:r,expanded:model.expanded)
     let overCard=model.expanded && x<model.contentWidth/2 && y>=r.height+8 && y<=r.height+8+model.surfaceHeight
     let overPreview=(model.banner || devicePresentation.current != nil) && x<model.previewWidth/2 && y>=r.height+8 && y<=r.height+8+(model.banner ? 44:DevicePresentation.height)
-    flowPanel.ignoresMouseEvents = !overPreview && !overCard && !(overTrigger && y<=r.height)
+    let ignoresMouse = !overPreview && !overCard && !(overTrigger && y<=r.height) && !model.resizing
+    if flowPanel.ignoresMouseEvents != ignoresMouse {flowPanel.ignoresMouseEvents=ignoresMouse}
     switch interaction.update(now:ProcessInfo.processInfo.systemUptime,trigger:overTrigger,card:overCard || overBridge || model.dragTarget || model.favoriteInteraction || model.searchInteraction || model.popupTracking || model.resizing || Date()<model.contentUntil,expanded:model.expanded,dragging:NSEvent.pressedMouseButtons != 0,hoverAllowed:hoverContext.allowed) {
     case .show: expand(true)
     case .hide: expand(false)
@@ -1209,7 +1221,8 @@ func updateLinks(){
         if model.signal != .checking {model.signal = .checking}
         if !model.clients.isEmpty {model.clients=[]}
         if !model.automaticTasks.isEmpty {model.automaticTasks=[]}
-        model.taskHealth="";automaticLastSeen.removeAll()
+        if !model.taskHealth.isEmpty {model.taskHealth=""}
+        automaticLastSeen.removeAll()
         noticeStream=NotificationStream();clientMisses.removeAll()
         return
     }
@@ -1256,7 +1269,8 @@ func updateLinks(){
                 return state
             }
             if model.clients != stable {model.clients=stable}
-            model.hiddenClients.formIntersection(Set(stable.filter{$0.signal == .active}.map(\.id)))
+            let hiddenClients=model.hiddenClients.intersection(Set(stable.filter{$0.signal == .active}.map(\.id)))
+            if model.hiddenClients != hiddenClients {model.hiddenClients=hiddenClients}
             let signal=stable.contains{$0.signal == .active} ? ClientSignal.active:result
             if model.signal != signal {model.signal=signal}
         }
@@ -1354,7 +1368,7 @@ struct QuietButton:ButtonStyle {
     @Environment(\.accessibilityReduceMotion) var reduce
     var filled:Bool=false
     func makeBody(configuration:Configuration)->some View {
-        configuration.label.modifier(TextAction(pressed:configuration.isPressed))
+        configuration.label.contentShape(Rectangle()).modifier(TextAction(pressed:configuration.isPressed))
     }
 }
 // The surface changes its path; content keeps its natural size throughout.
@@ -2058,7 +2072,7 @@ struct Cloud:View {
                 .modifier(LiquidSurface(neckWidth:m.neckWidth,cornerRadius:PanelGeometry.outerRadius))
                 .overlay(alignment:.leading){if m.expanded {resizeEdge(true)}}
                 .overlay(alignment:.trailing){if m.expanded {resizeEdge(false)}}
-                .onChange(of:height,initial:true){_,new in m.surfaceHeight=new}
+                .onChange(of:height,initial:true){_,new in m.surfaceHeight=new;track()}
                 .onDrop(of:[UTType.fileURL.identifier,UTType.url.identifier,UTType.plainText.identifier,UTType.image.identifier,UTType.html.identifier],delegate:FileDrop(m:m))
                 .modifier(NotchSlide(progress:reduce ? 1:(showing ? 1:0),retreat:m.bar+8))
                 .opacity(reduce && !m.expanded && !m.banner && !showingDevice ? 0:1)
@@ -2306,14 +2320,16 @@ flowPanel.backgroundColor = .clear
 flowPanel.hasShadow = false
 flowPanel.level = NSWindow.Level(rawValue:NSWindow.Level.mainMenu.rawValue+2)
 flowPanel.hidesOnDeactivate = false
+flowPanel.acceptsMouseMovedEvents = true
 flowPanel.collectionBehavior = [.canJoinAllSpaces,.canJoinAllApplications,.fullScreenAuxiliary,.stationary,.ignoresCycle]
-let host = NSHostingView(rootView:Cloud(m:model))
+let host = PanelHostingView(rootView:Cloud(m:model))
 host.sizingOptions = []
 flowPanel.contentView = host
 hitPanel.isOpaque=false
 hitPanel.backgroundColor = NSColor.black.withAlphaComponent(0.015)
 hitPanel.hasShadow=false
 hitPanel.hidesOnDeactivate=false
+hitPanel.acceptsMouseMovedEvents=true
 hitPanel.collectionBehavior=flowPanel.collectionBehavior
 hitPanel.level=NSWindow.Level(rawValue:flowPanel.level.rawValue+1)
 let trigger=Trigger(title:"",target:actions,action:#selector(MenuActions.hitNotch))
@@ -2377,6 +2393,10 @@ deviceWatcher.onChange={device,connected in
 deviceWatcher.refresh()
 let deviceTimer=Timer(timeInterval:2,repeats:true){_ in deviceWatcher.refresh()}
 RunLoop.main.add(deviceTimer,forMode:.common)
+// Update click-through on pointer movement; the timer only maintains hover deadlines.
+let pointerEvents:NSEvent.EventTypeMask=[.mouseMoved,.leftMouseDragged,.rightMouseDragged]
+let localPointer=NSEvent.addLocalMonitorForEvents(matching:pointerEvents){event in track();return event}
+let globalPointer=NSEvent.addGlobalMonitorForEvents(matching:pointerEvents){_ in track()}
 let trackingTimer=Timer(timeInterval:0.025,repeats:true){_ in
     track()
 }

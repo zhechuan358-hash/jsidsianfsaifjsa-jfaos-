@@ -29,11 +29,11 @@ struct FluidTabs: View {
                                 if !compact {Text(items[index].1)}
                             }.font(.system(size:12,weight:selection==items[index].0 ? .semibold:.medium))
                                 .foregroundStyle(Color.primary.opacity(selection==items[index].0 ? 1:0.5))
-                                .frame(width:slot,height:height).contentShape(Capsule())
+                                .frame(width:slot,height:height+2*inset).contentShape(Rectangle())
                         }.buttonStyle(QuietButton()).help(items[index].1).accessibilityLabel(items[index].1)
                             .accessibilityAddTraits(selection==items[index].0 ? .isSelected:[])
                     }
-                }.padding(inset)
+                }.padding(.horizontal,inset)
             }
             .frame(width:geometry.size.width,height:compact ? 40:44)
             .background(Color.primary.opacity(0.035),in:track).glassEffect(.clear,in:track)
