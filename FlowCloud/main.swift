@@ -1934,11 +1934,11 @@ struct Cloud:View {
                 .contextMenu {Button("选区录屏") {capture(true,selection:true)}.disabled(recorder.active || m.busy)}
             Spacer(minLength:0)
             HStack(spacing:12) {
-                HStack(spacing:6) {
+                HStack(spacing:5) {
                     Image(systemName:"cpu").font(PanelIcon.action)
-                    Text(m.cpu).monospacedDigit().frame(width:34,alignment:.trailing)
+                    Text(m.cpu).monospacedDigit()
                 }
-                HStack(spacing:6) {
+                HStack(spacing:5) {
                     Image(systemName:"memorychip").font(PanelIcon.action)
                     Text(ComputerParameters.memory).monospacedDigit()
                 }
@@ -1961,7 +1961,7 @@ struct Cloud:View {
             }.menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize().modifier(TextAction(pressed:false))
                 .help("电脑参数 · 查看与复制").accessibilityLabel("电脑参数")
         }.font(.system(size:11,weight:.medium)).foregroundStyle(.secondary)
-            .buttonStyle(QuietButton()).frame(height:28).padding(.horizontal,12)
+            .buttonStyle(QuietButton()).frame(height:28).padding(.leading,10)
     }
     var shelfContent:some View {
         let files=m.files.filter{query.isEmpty || $0.lastPathComponent.localizedCaseInsensitiveContains(query)}

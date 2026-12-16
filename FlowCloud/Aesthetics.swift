@@ -132,6 +132,10 @@ struct AestheticGrouping:Codable,Equatable {
 }
 
 enum AestheticArchive {
+    // SwiftUI hosts can report the entire scroll viewport as the visible rect.
+    static func containsDrop(_ point:CGPoint,bounds:CGRect,visible:CGRect)->Bool {
+        bounds.intersection(visible).contains(point)
+    }
     static let dragType=UTType(exportedAs:"local.flowcloud.aesthetic-items")
     struct Image:Sendable {
         let item:Aesthetic
@@ -315,7 +319,16 @@ enum AestheticArchive {
         if let payload=try? JSONEncoder().encode(valid.sorted{$0.uuidString<$1.uuidString}) {
             provider.registerDataRepresentation(forTypeIdentifier:AestheticArchive.dragType.identifier,visibility:.ownProcess) {complete in complete(payload,nil);return nil}
         }
-        guard let local=localURL(item),let data=try? Data(contentsOf:local),let type=try? ImageCollection.validated(data) else {return provider}
+        if let (exported,type,data)=dragFile(item) {
+            provider.suggestedName=exported.lastPathComponent
+            provider.registerDataRepresentation(forTypeIdentifier:UTType.fileURL.identifier,visibility:.all) {complete in complete(exported.dataRepresentation,nil);return nil}
+            provider.registerFileRepresentation(forTypeIdentifier:type.identifier,fileOptions:[],visibility:.all) {complete in complete(exported,false,nil);return nil}
+            provider.registerDataRepresentation(forTypeIdentifier:type.identifier,visibility:.all) {complete in complete(data,nil);return nil}
+        }
+        return provider
+    }
+    func dragFile(_ item:Aesthetic)->(URL,UTType,Data)? {
+        guard let local=localURL(item),let data=try? Data(contentsOf:local),let type=try? ImageCollection.validated(data) else {return nil}
         do {
             let exports=FileManager.default.temporaryDirectory.appendingPathComponent("local.flowcloud-image-exports",isDirectory:true)
             let old=(try? FileManager.default.contentsOfDirectory(at:exports,includingPropertiesForKeys:[.contentModificationDateKey])) ?? []
@@ -328,12 +341,8 @@ enum AestheticArchive {
             let name=String((title.isEmpty ? "审美素材":title).prefix(80))+"."+(type.preferredFilenameExtension ?? local.pathExtension)
             let exported=destination.appendingPathComponent(name)
             try data.write(to:exported,options:.atomic)
-            provider.suggestedName=name
-            provider.registerDataRepresentation(forTypeIdentifier:UTType.fileURL.identifier,visibility:.all) {complete in complete(exported.dataRepresentation,nil);return nil}
-            provider.registerFileRepresentation(forTypeIdentifier:type.identifier,fileOptions:[],visibility:.all) {complete in complete(exported,false,nil);return nil}
-            provider.registerDataRepresentation(forTypeIdentifier:type.identifier,visibility:.all) {complete in complete(data,nil);return nil}
-            return provider
-        } catch {feedback="素材暂时无法拖出，请检查存储权限";return provider}
+            return (exported,type,data)
+        } catch {feedback="素材暂时无法拖出，请检查存储权限";return nil}
     }
     func loadDraggedImages(_ provider:NSItemProvider,completion:@escaping @MainActor (Set<UUID>)->Void) {
         provider.loadDataRepresentation(forTypeIdentifier:AestheticArchive.dragType.identifier) {data,_ in
@@ -524,6 +533,7 @@ private struct AestheticDetail:View {
 
 @MainActor private final class AestheticInspector:ObservableObject {
     @Published private(set) var activeID:UUID?
+    weak var libraryBounds:NSView?
     private var anchors=[UUID:NSView]()
     private var window:NSPanel?
     private var hoverTask:Task<Void,Never>?
@@ -632,22 +642,114 @@ private struct AestheticAnchor:NSViewRepresentable {
 private enum AestheticFilter:Equatable {case all,ungrouped,group(UUID)}
 enum AestheticAction:Equatable {case createGroup,upload,select,export,exportAll}
 
-private struct AestheticGroupDrop:DropDelegate {
+// Start the session on the image itself so a button or horizontal scroll view
+// cannot consume the initial mouse drag. Only the file is shared outside the app.
+private struct LibraryDrag:NSViewRepresentable {
+    let item:Aesthetic
+    let ids:Set<UUID>
+    let inspector:AestheticInspector
     let store:AestheticStore
-    let destination:AestheticFilter
-    let enabled:Bool
-    @Binding var target:AestheticFilter?
-    func validateDrop(info:DropInfo)->Bool {enabled && info.hasItemsConforming(to:[AestheticArchive.dragType.identifier,UTType.fileURL.identifier])}
-    func dropEntered(info:DropInfo) {target=destination}
-    func dropExited(info:DropInfo) {if target==destination {target=nil}}
-    func dropUpdated(info:DropInfo)->DropProposal? {DropProposal(operation:info.hasItemsConforming(to:[AestheticArchive.dragType.identifier]) ? .move:.copy)}
-    func performDrop(info:DropInfo)->Bool {
-        target=nil
-        guard validateDrop(info:info) else {return false}
-        let group:UUID?
-        switch destination {case .group(let id):group=id;case .ungrouped:group=nil;case .all:return false}
-        return store.receiveGroupDrop(info.itemProviders(for:[AestheticArchive.dragType.identifier,UTType.fileURL.identifier]),to:group)
+    let click:()->Void
+    let begin:()->Void
+    func makeNSView(context:Context)->Source {Source()}
+    func updateNSView(_ view:Source,context:Context) {view.config=self}
+
+    final class Source:NSView,NSDraggingSource {
+        var config:LibraryDrag?
+        var start:NSPoint?
+        private var moving=Set<UUID>()
+        private weak var target:LibraryTarget.Target?
+        private var ghost:NSImageView?
+        private func destination(at point:NSPoint)->LibraryTarget.Target? {
+            LibraryTarget.Target.live.allObjects.first {view in
+                view.window === window && !view.isHiddenOrHasHiddenAncestor &&
+                    view.config?.enabled == true && AestheticArchive.containsDrop(view.convert(point,from:nil),bounds:view.bounds,visible:view.visibleRect)
+            }
+        }
+        private func reset() {
+            target?.config?.hover(false);target=nil
+            ghost?.removeFromSuperview();ghost=nil
+            start=nil;moving=[]
+        }
+        override func viewWillMove(toWindow newWindow:NSWindow?) {
+            if newWindow==nil {reset()}
+            super.viewWillMove(toWindow:newWindow)
+        }
+        override func acceptsFirstMouse(for event:NSEvent?)->Bool {true}
+        override func hitTest(_ point:NSPoint)->NSView? {
+            NSApp.currentEvent?.type == .rightMouseDown ? nil:super.hitTest(point)
+        }
+        override func mouseDown(with event:NSEvent) {reset();start=event.locationInWindow}
+        override func mouseUp(with event:NSEvent) {
+            guard start != nil else {return}
+            let ids=moving,drop=destination(at:event.locationInWindow)
+            reset()
+            if !ids.isEmpty {drop?.config?.receive(ids)}
+            else if bounds.contains(convert(event.locationInWindow,from:nil)) {config?.click()}
+        }
+        override func mouseDragged(with event:NSEvent) {
+            let point=event.locationInWindow
+            guard let config,let origin=start,let host=window?.contentView else {return}
+            if moving.isEmpty {
+                guard hypot(point.x-origin.x,point.y-origin.y)>3 else {return}
+                moving=config.ids;config.begin()
+                let preview=NSImageView(frame:NSRect(x:0,y:0,width:58,height:46))
+                preview.image=config.store.localURL(config.item).flatMap(ImageCollection.cachedThumbnail) ?? NSImage(systemSymbolName:"photo",accessibilityDescription:nil)
+                preview.imageScaling = .scaleProportionallyUpOrDown
+                preview.alphaValue=0.8;preview.wantsLayer=true
+                preview.layer?.cornerRadius=8;preview.layer?.masksToBounds=true
+                host.addSubview(preview);ghost=preview
+            }
+            let next=destination(at:point)
+            if next !== target {
+                target?.config?.hover(false);target=next;target?.config?.hover(true)
+            }
+            let local=host.convert(point,from:nil)
+            ghost?.setFrameOrigin(NSPoint(x:local.x+10,y:local.y-20))
+            // Handle grouping locally, even when the source image is still downloading.
+            // Only start a system file drag once the pointer leaves the library.
+            let area=config.inspector.libraryBounds
+            guard next==nil,let area,!area.bounds.insetBy(dx:-16,dy:-16).contains(area.convert(point,from:nil)),
+                  config.store.localURL(config.item) != nil else {return}
+            reset()
+            guard let (url,type,data)=config.store.dragFile(config.item) else {return}
+            let paste=NSPasteboardItem()
+            paste.setString("library",forType:LibraryTarget.kind)
+            paste.setString(url.absoluteString,forType:.fileURL)
+            paste.setData(data,forType:NSPasteboard.PasteboardType(type.identifier))
+            let drag=NSDraggingItem(pasteboardWriter:paste)
+            let image=config.store.localURL(config.item).flatMap(ImageCollection.cachedThumbnail) ?? NSImage(systemSymbolName:"photo",accessibilityDescription:nil)
+            drag.setDraggingFrame(NSRect(origin:convert(point,from:nil),size:bounds.size),contents:image)
+            beginDraggingSession(with:[drag],event:event,source:self)
+        }
+        func draggingSession(_ session:NSDraggingSession,sourceOperationMaskFor context:NSDraggingContext)->NSDragOperation {
+            context == .withinApplication ? .move:.copy
+        }
+
     }
+}
+
+private struct LibraryTarget:NSViewRepresentable {
+    static let kind=NSPasteboard.PasteboardType(AestheticArchive.dragType.identifier)
+    let enabled:Bool
+    let hover:(Bool)->Void
+    let receive:(Set<UUID>)->Void
+    func makeNSView(context:Context)->Target {
+        let view=Target()
+        Target.live.add(view)
+        return view
+    }
+    func updateNSView(_ view:Target,context:Context) {view.config=self}
+    final class Target:NSView {
+        static let live=NSHashTable<Target>.weakObjects()
+        var config:LibraryTarget?
+        override func hitTest(_ point:NSPoint)->NSView? {nil}
+    }
+}
+private struct LibraryBounds:NSViewRepresentable {
+    let inspector:AestheticInspector
+    func makeNSView(context:Context)->NSView {NSView()}
+    func updateNSView(_ view:NSView,context:Context) {inspector.libraryBounds=view}
 }
 
 struct AestheticsView: View {
@@ -751,86 +853,115 @@ struct AestheticsView: View {
     }
     private func groupLabel(_ title:String,count:Int?=nil,selected:Bool,targeted:Bool=false)->some View {
         HStack(spacing:6) {
-            Text(title).font(.system(size:12,weight:selected ? .semibold:.regular)).foregroundStyle(targeted ? Color.cloudAccent:selected ? Color.primary:Color.secondary)
-            if let count {Text("\(count)").font(.system(size:11)).monospacedDigit().foregroundStyle(PanelTone.detail)}
-        }.fixedSize().frame(height:28)
+            Text(title).font(.system(size:12,weight:selected || targeted ? .semibold:.regular)).lineLimit(1)
+            if let count {
+                Text(String(count)).font(.system(size:10,weight:.medium)).monospacedDigit()
+                    .padding(.horizontal,5).frame(minWidth:17,minHeight:17)
+                    .background(.primary.opacity(0.09),in:Capsule())
+            }
+        }.fixedSize().padding(.horizontal,10).frame(height:30)
+            .foregroundStyle(selected || targeted ? Color.primary:Color.secondary)
+            .background(Color.primary.opacity(targeted ? 0.20:selected ? 0.12:0.04),in:Capsule())
+            .overlay {if targeted {Capsule().strokeBorder(Color.accentColor,lineWidth:2)}}
+            .contentShape(Rectangle())
     }
     private func groupButton(_ title:String,count:Int,destination:AestheticFilter)->some View {
         Button {filter=destination} label: {
             groupLabel(title,count:count,selected:filter==destination,targeted:dropTarget==destination)
-                .overlay(alignment:.bottom) {if dropTarget==destination {Color.cloudAccent.frame(height:2)}}
-        }.contentShape(Rectangle())
-            .onDrop(of:[AestheticArchive.dragType.identifier,UTType.fileURL.identifier],delegate:AestheticGroupDrop(store:store,destination:destination,enabled:active,target:$dropTarget))
+        }
+        .overlay {
+            LibraryTarget(enabled:active,hover:{over in
+                if over {dropTarget=destination} else if dropTarget==destination {dropTarget=nil}
+            },receive:{ids in
+                let group:UUID?
+                if case .group(let id)=destination {group=id} else {group=nil}
+                store.moveImages(ids,to:group)
+                guard store.feedback.isEmpty else {return}
+                selected=[];selecting=false
+                store.feedback="已移入「"+title+"」 · \(ids.count) 张"
+            })
+        }
+        .onDrop(of:[UTType.fileURL.identifier],isTargeted:Binding(get:{dropTarget==destination},set:{over in
+            if over {dropTarget=destination} else if dropTarget==destination {dropTarget=nil}
+        })) {providers in
+            guard active,!providers.contains(where:{$0.hasItemConformingToTypeIdentifier(AestheticArchive.dragType.identifier)}) else {return false}
+            if case .group(let id)=destination {return store.receiveGroupDrop(providers,to:id)}
+            return store.receiveGroupDrop(providers,to:nil)
+        }
     }
     private var groups:some View {
-        HStack(spacing:12) {
-            ScrollView(.horizontal) {
-                HStack(spacing:16) {
-                    Button {filter = .all} label:{groupLabel("全部",count:store.items.count,selected:filter == .all)}
-                    groupButton("未分组",count:store.items.filter{store.grouping.group(for:$0.id)==nil}.count,destination:.ungrouped)
-                    ForEach(store.grouping.groups) {group in
-                        groupButton(group.name,count:store.items.filter{store.grouping.group(for:$0.id)==group.id}.count,destination:.group(group.id))
-                            .contextMenu {
-                                Button("重命名…") {editGroup(group)}
-                                Button("向前移动") {store.moveGroup(group.id,by:-1)}.disabled(store.grouping.groups.first?.id==group.id)
-                                Button("向后移动") {store.moveGroup(group.id,by:1)}.disabled(store.grouping.groups.last?.id==group.id)
-                                Button("解散分组，保留图片") {store.dissolveGroup(group.id)}
-                            }
-                    }
-                }
-            }.scrollIndicators(.never)
-            if selecting {Menu("移动 \(selected.count)") {destinations(selected)}.disabled(selected.isEmpty)}
-            Button(selecting ? "完成":"选择") {inspector.dismiss();selecting.toggle();selected=[]}.foregroundStyle(selecting ? Color.primary:Color.secondary)
-            Button(action:chooseImages) {Image(systemName:"plus").font(PanelIcon.action).frame(width:24,height:28)}.help("上传图片").accessibilityLabel("上传图片")
-            Button {editGroup()} label:{
-                Image(systemName:"folder.badge.plus").font(PanelIcon.action).frame(width:30,height:28)
-                    .background(Color.primary.opacity(newGroupTarget ? 0.15:0),in:RoundedRectangle(cornerRadius:8))
-                    .contentShape(Rectangle())
-            }.help("新建分组，或拖入图片建组").accessibilityLabel("新建分组")
-                .onDrop(of:[AestheticArchive.dragType.identifier],isTargeted:$newGroupTarget) {providers in
-                    guard active,!enteringGroup,let provider=providers.first else {return false}
-                    store.loadDraggedImages(provider) {ids in
-                        guard active,!enteringGroup else {return}
-                        editGroup(moving:ids)
-                    }
-                    return true
-                }
-                .popover(isPresented:$enteringGroup,attachmentAnchor:.rect(.bounds),arrowEdge:.bottom) {
-                    VStack(alignment:.leading,spacing:12) {
-                        Text(editingGroup==nil ? "新建分组":"重命名分组").font(RowTypography.title)
-                        if !pendingGroupImages.isEmpty {
-                            Text("保存后移入 \(pendingGroupImages.count) 张图片").foregroundStyle(.secondary)
+        VStack(spacing:6) {
+            HStack(spacing:8) {
+                ScrollView(.horizontal) {
+                    HStack(spacing:6) {
+                        Button {filter = .all} label:{groupLabel("全部",count:store.items.count,selected:filter == .all)}
+                        groupButton("未分组",count:store.items.filter{store.grouping.group(for:$0.id)==nil}.count,destination:.ungrouped)
+                        ForEach(store.grouping.groups) {group in
+                            groupButton(group.name,count:store.items.filter{store.grouping.group(for:$0.id)==group.id}.count,destination:.group(group.id))
+                                .contextMenu {
+                                    Button("重命名…") {editGroup(group)}
+                                    Button("向前移动") {store.moveGroup(group.id,by:-1)}.disabled(store.grouping.groups.first?.id==group.id)
+                                    Button("向后移动") {store.moveGroup(group.id,by:1)}.disabled(store.grouping.groups.last?.id==group.id)
+                                    Button("解散分组，保留图片") {store.dissolveGroup(group.id)}
+                                }
                         }
-                        TextField("分组名称",text:$groupDraft).textFieldStyle(.plain).focused($editing).onSubmit(saveGroup)
-                            .padding(10).background(Color.primary.opacity(0.06),in:RoundedRectangle(cornerRadius:12))
-                        if !store.feedback.isEmpty {Text(store.feedback).foregroundStyle(.secondary)}
-                        HStack {Spacer();Button("取消") {enteringGroup=false};Button("保存",action:saveGroup)}.buttonStyle(QuietButton())
-                    }.font(.system(size:12)).padding(16).frame(width:260)
+                    }
+                }.scrollIndicators(.never)
+                Button {editGroup()} label:{
+                    Label("新建分组",systemImage:"folder.badge.plus").fixedSize()
+                        .padding(.horizontal,10).frame(height:30)
+                        .background(Color.primary.opacity(newGroupTarget ? 0.18:0.04),in:Capsule())
+                        .overlay {Capsule().strokeBorder(newGroupTarget ? Color.accentColor:Color.secondary.opacity(0.45),style:StrokeStyle(lineWidth:newGroupTarget ? 2:1,dash:[4,3]))}
+                        .contentShape(Rectangle())
+                }.help("新建分组，或拖入图片建组").accessibilityLabel("新建分组")
+                    .overlay {
+                        LibraryTarget(enabled:active && !enteringGroup,hover:{newGroupTarget=$0},receive:{editGroup(moving:$0)})
+                    }
+                    .popover(isPresented:$enteringGroup,attachmentAnchor:.rect(.bounds),arrowEdge:.bottom) {
+                        VStack(alignment:.leading,spacing:12) {
+                            Text(editingGroup==nil ? "新建分组":"重命名分组").font(RowTypography.title)
+                            if !pendingGroupImages.isEmpty {
+                                Text("保存后移入 \(pendingGroupImages.count) 张图片").foregroundStyle(.secondary)
+                            }
+                            TextField("分组名称",text:$groupDraft).textFieldStyle(.plain).focused($editing).onSubmit(saveGroup)
+                                .padding(10).background(Color.primary.opacity(0.06),in:RoundedRectangle(cornerRadius:12))
+                            if !store.feedback.isEmpty {Text(store.feedback).foregroundStyle(.secondary)}
+                            HStack {Spacer();Button("取消") {enteringGroup=false};Button("保存",action:saveGroup)}.buttonStyle(QuietButton())
+                        }.font(.system(size:12)).padding(16).frame(width:260)
+                    }
+            }.frame(height:30)
+            HStack(spacing:8) {
+                if selecting {Menu("移动 \(selected.count)") {destinations(selected)}.disabled(selected.isEmpty)}
+                Button(selecting ? "完成":"选择") {inspector.dismiss();selecting.toggle();selected=[]}.foregroundStyle(selecting ? Color.primary:Color.secondary)
+                Button(action:chooseImages) {Label("上传",systemImage:"photo.badge.plus").fixedSize().frame(height:26)}.help("上传图片").accessibilityLabel("上传图片")
+                Spacer(minLength:0)
+                if selecting || filter != .all || !search.isEmpty {
+                    Button {chooseExport()} label:{Image(systemName:"square.and.arrow.up").font(PanelIcon.action).frame(width:24,height:28)}
+                        .disabled(exportIDs.isEmpty || store.isExporting).help("打包导出 · "+exportName).accessibilityLabel("打包导出").accessibilityValue(exportName)
                 }
-            if selecting || filter != .all || !search.isEmpty {
-                Button {chooseExport()} label:{Image(systemName:"square.and.arrow.up").font(PanelIcon.action).frame(width:24,height:28)}
-                    .disabled(exportIDs.isEmpty || store.isExporting).help("打包导出 · "+exportName).accessibilityLabel("打包导出").accessibilityValue(exportName)
-            }
-            Button(store.isExporting ? "打包中…":"导出全部") {chooseExport(all:true)}
-                .fixedSize().disabled(store.items.isEmpty || store.isExporting)
-                .help("将整个审美库按分组导出为 ZIP，忽略搜索和选择")
-        }.font(.system(size:11,weight:.medium)).buttonStyle(QuietButton()).frame(height:28)
+                Button(store.isExporting ? "打包中…":"导出全部") {chooseExport(all:true)}
+                    .fixedSize().disabled(store.items.isEmpty || store.isExporting)
+                    .help("将整个审美库按分组导出为 ZIP，忽略搜索和选择")
+            }.foregroundStyle(.secondary).frame(height:26).padding(.leading,10).padding(.trailing,6)
+        }.font(.system(size:11,weight:.medium)).buttonStyle(QuietButton())
     }
     private func card(_ item:Aesthetic)->some View {
         let ids=selected.contains(item.id) ? selected:Set([item.id])
+        let open:()->Void = {
+            if selecting {if !selected.insert(item.id).inserted {selected.remove(item.id)}}
+            else if let url=store.localURL(item) {inspector.show(item,url:url,owner:owner)}
+            else if !item.error.isEmpty {store.refresh(item.id)}
+        }
         return VStack(alignment:.leading,spacing:6) {
-            Button {
-                if selecting {if !selected.insert(item.id).inserted {selected.remove(item.id)}}
-                else if let url=store.localURL(item) {inspector.show(item,url:url,owner:owner)}
-                else if !item.error.isEmpty {store.refresh(item.id)}
-            } label: {
+            Button(action:open) {
                 AestheticPreview(url:store.localURL(item),failed:!item.error.isEmpty,revision:item.previewRevision)
+                    .frame(maxWidth:.infinity).frame(height:82)
                     .overlay(alignment:.topLeading) {
                         if selecting {Image(systemName:selected.contains(item.id) ? "checkmark.circle.fill":"circle").font(.system(size:16)).foregroundStyle(.white).shadow(radius:3).padding(8)}
                     }
             }.buttonStyle(PanelCardButtonStyle(selected:selected.contains(item.id),radius:PanelGeometry.imageRadius)).accessibilityLabel("预览 "+item.title)
                 .background(AestheticAnchor(id:item.id,inspector:inspector))
-                .onDrag {inspector.dismiss();return store.dragProvider(item,ids:ids)}
+                .overlay {LibraryDrag(item:item,ids:ids,inspector:inspector,store:store,click:open,begin:{inspector.dismiss(immediately:true)})}
                 .onHover {inspector.hover($0 && !selecting && active,item:item,url:store.localURL(item),owner:owner)}
             Text(item.title).font(RowTypography.title).lineLimit(1).truncationMode(.middle)
             HStack(spacing:6) {
@@ -880,16 +1011,28 @@ struct AestheticsView: View {
                 Group {
                     if visible.isEmpty {PanelEmptyState(title:"没有匹配的图片",height:160)}
                     else {
-                        ScrollView(.horizontal) {
-                            LazyHStack(spacing:8) {ForEach(visible) {item in card(item).frame(width:132)}}
-                        }.scrollIndicators(.never).scrollBounceBehavior(.basedOnSize)
+                        GeometryReader {area in
+                            let columns=max(2,Int((area.size.width+8)/132))
+                            let width=(area.size.width+8)/CGFloat(columns)-8
+                            ScrollView(.horizontal) {
+                                LazyHStack(spacing:8) {ForEach(visible) {item in card(item).frame(width:width,height:160)}}
+                            }.scrollIndicators(.never).scrollBounceBehavior(.basedOnSize)
+                        }
                     }
                 }.frame(height:160).overlay {
                     if dropping {RoundedRectangle(cornerRadius:PanelGeometry.cardRadius).strokeBorder(Color.cloudAccent.opacity(0.55),lineWidth:1).allowsHitTesting(false)}
                 }
             }
-            if !store.feedback.isEmpty {Text(store.feedback).font(.system(size:10)).foregroundStyle(.secondary)}
-        }.contextMenu {
+            if !store.feedback.isEmpty {
+                Text(store.feedback).font(.system(size:10)).foregroundStyle(.secondary)
+                    .task(id:store.feedback) {
+                        let message=store.feedback
+                        guard message.hasPrefix("已移入「") else {return}
+                        try? await Task.sleep(for:.seconds(2))
+                        if !Task.isCancelled,store.feedback==message {store.feedback=""}
+                    }
+            }
+        }.background(LibraryBounds(inspector:inspector)).contextMenu {
             Button("新建分组…") {editGroup()}
             Button("选择多张图片") {inspector.dismiss();selecting=true}
             Button("上传图片",action:chooseImages)

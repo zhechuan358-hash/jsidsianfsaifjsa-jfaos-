@@ -10,6 +10,11 @@ with tempfile.TemporaryDirectory(prefix="flowcloud-aesthetics-check-") as tempor
     store = (root / "Aesthetics.swift").read_text().split("let aestheticStore=")[0]
     source = parser + "\n" + store + r'''
 let directory=URL(fileURLWithPath:CommandLine.arguments[1],isDirectory:true)
+let bounds=CGRect(x:0,y:0,width:88,height:30)
+let viewport=CGRect(x:-500,y:-252,width:600,height:342)
+precondition(!AestheticArchive.containsDrop(CGPoint(x:-340,y:13),bounds:bounds,visible:viewport))
+precondition(AestheticArchive.containsDrop(CGPoint(x:42,y:13),bounds:bounds,visible:viewport))
+precondition(!AestheticArchive.containsDrop(CGPoint(x:4,y:13),bounds:bounds,visible:CGRect(x:20,y:0,width:68,height:30)))
 let store=MainActor.assumeIsolated {AestheticStore(directory:directory.appendingPathComponent("library"))}
 let bitmap=NSBitmapImageRep(bitmapDataPlanes:nil,pixelsWide:24,pixelsHigh:12,bitsPerSample:8,samplesPerPixel:4,hasAlpha:true,isPlanar:false,colorSpaceName:.deviceRGB,bytesPerRow:0,bitsPerPixel:0)!
 let data=bitmap.representation(using:.png,properties:[:])!
