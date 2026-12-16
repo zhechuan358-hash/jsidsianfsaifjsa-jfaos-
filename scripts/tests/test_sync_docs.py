@@ -64,6 +64,12 @@ class DocumentationIntegrationTests(unittest.TestCase):
             self.assertNotIn("JPEG 图片压缩", outputs[name])
             self.assertNotIn("### 5.2 自动下载暂存\n\n- 首次启动", outputs[name])
 
+    def test_image_limit_ignores_drop_payload_size(self):
+        path = self.root / "FlowCloud/Aesthetics.swift"
+        path.write_text("// data.count<=4096 is a drag payload limit\n" + path.read_text(), encoding="utf-8")
+        outputs = SYNC.generate(self.root)
+        self.assertIn("单张原文件不超过 **16 MiB**", outputs["docs/功能说明.md"])
+
     def test_updater_config_reaches_generated_documents(self):
         source = self.root / "FlowCloud/build.command"
         source.write_text(source.read_text().replace("<integer>3600</integer>", "<integer>7200</integer>"), encoding="utf-8")

@@ -643,6 +643,7 @@ final class Trigger:NSButton {
     }
     override func draggingEntered(_ sender:NSDraggingInfo)->NSDragOperation {
         guard !hidden, !model.busy, !dialogActive,
+              !(model.section == .aesthetics && sender.draggingPasteboard.types?.contains(NSPasteboard.PasteboardType(AestheticArchive.dragType.identifier)) == true),
               sender.draggingPasteboard.canReadObject(forClasses:[NSURL.self,NSString.self,NSImage.self],options:nil) else {return []}
         let files=sender.draggingPasteboard.canReadObject(forClasses:[NSURL.self],options:[.urlReadingFileURLsOnly:true])
         if model.section == .conversion && !files {return []}
@@ -662,6 +663,7 @@ final class Trigger:NSButton {
     override func prepareForDragOperation(_ sender:NSDraggingInfo)->Bool {model.dragTarget}
     override func performDragOperation(_ sender:NSDraggingInfo)->Bool {
         model.dragTarget=false
+        guard !(model.section == .aesthetics && sender.draggingPasteboard.types?.contains(NSPasteboard.PasteboardType(AestheticArchive.dragType.identifier)) == true) else {return false}
         let urls=sender.draggingPasteboard.readObjects(forClasses:[NSURL.self],options:[.urlReadingFileURLsOnly:true]) as? [URL] ?? []
         if !urls.isEmpty {
             if model.section == .conversion {conversionStore.add(urls);return true}
@@ -1876,6 +1878,8 @@ struct Cloud:View {
                     Button("新建分组…") {aestheticAction = .createGroup}
                     Button("上传图片…") {aestheticAction = .upload}
                     Button("选择多张图片") {aestheticAction = .select}
+                    Button("导出全部图片…") {aestheticAction = .exportAll}.disabled(aestheticStore.items.isEmpty || aestheticStore.isExporting)
+                    Button("导出当前范围…") {aestheticAction = .export}.disabled(aestheticStore.items.isEmpty || aestheticStore.isExporting)
                     Divider()
                 }
                 Button(m.deadline != nil ? "暂停专注":m.paused != nil ? "继续专注":"专注 25 分钟",action:m.toggle)
@@ -2219,7 +2223,7 @@ struct Cloud:View {
 struct FileDrop:DropDelegate {
     let m:Monitor
     func validateDrop(info:DropInfo)->Bool {
-        !m.busy && !dialogActive && info.hasItemsConforming(to:m.section == .conversion ? [UTType.fileURL.identifier]:[UTType.fileURL.identifier,UTType.url.identifier,UTType.plainText.identifier,UTType.image.identifier,UTType.html.identifier])
+        !m.busy && !dialogActive && !(m.section == .aesthetics && info.hasItemsConforming(to:[AestheticArchive.dragType.identifier])) && info.hasItemsConforming(to:m.section == .conversion ? [UTType.fileURL.identifier]:[UTType.fileURL.identifier,UTType.url.identifier,UTType.plainText.identifier,UTType.image.identifier,UTType.html.identifier])
     }
     func dropEntered(info:DropInfo) {
         let files=info.hasItemsConforming(to:[UTType.fileURL.identifier])

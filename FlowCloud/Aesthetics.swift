@@ -2,7 +2,7 @@ import SwiftUI
 import ImageIO
 import UniformTypeIdentifiers
 
-struct Aesthetic: Identifiable, Codable {
+struct Aesthetic: Identifiable, Codable, Sendable {
     let id: UUID
     var title: String
     var author: String
@@ -121,7 +121,7 @@ enum ImageCollection {
     }
 }
 
-struct AestheticGroup:Identifiable,Codable,Equatable {
+struct AestheticGroup:Identifiable,Codable,Equatable,Sendable {
     let id:UUID
     var name:String
 }
@@ -131,9 +131,84 @@ struct AestheticGrouping:Codable,Equatable {
     func group(for id:UUID)->UUID? {assignments[id.uuidString]}
 }
 
+enum AestheticArchive {
+    static let dragType=UTType(exportedAs:"local.flowcloud.aesthetic-items")
+    struct Image:Sendable {
+        let item:Aesthetic
+        let local:URL?
+        let group:AestheticGroup?
+    }
+    private struct Source:Codable {
+        let id:UUID
+        let title:String
+        let author:String
+        let source:URL
+        let group:String?
+        let file:String?
+        let status:String
+    }
+    struct Failure:LocalizedError {
+        let message:String
+        var errorDescription:String? {message}
+    }
+    private static func name(_ raw:String)->String {
+        let clean=raw.components(separatedBy:CharacterSet(charactersIn:"/:\\").union(.controlCharacters)).joined(separator:" ").trimmingCharacters(in:.whitespacesAndNewlines)
+        var result=""
+        for character in clean.prefix(80) {
+            guard (result+String(character)).utf8.count<=200 else {break}
+            result.append(character)
+        }
+        return result.isEmpty || result=="." || result==".." ? "审美素材":result
+    }
+    static func write(_ images:[Image],to destination:URL) throws -> Int {
+        guard destination.isFileURL,!images.isEmpty else {throw Failure(message:"没有可导出的图片")}
+        let fm=FileManager.default,work=fm.temporaryDirectory.appendingPathComponent("flowcloud-aesthetics-"+UUID().uuidString,isDirectory:true)
+        let folder=work.appendingPathComponent("审美图片",isDirectory:true)
+        let archive=destination.deletingLastPathComponent().appendingPathComponent(".flowcloud-"+UUID().uuidString+".zip")
+        try fm.createDirectory(at:folder,withIntermediateDirectories:true)
+        defer {try? fm.removeItem(at:work);try? fm.removeItem(at:archive)}
+        var sources=[Source](),groupFolders=[UUID:String](),exported=0
+        for (index,image) in images.enumerated() {
+            var path:String?
+            if let local=image.local,fm.fileExists(atPath:local.path) {
+                let values=try local.resourceValues(forKeys:[.isRegularFileKey,.isSymbolicLinkKey,.fileSizeKey])
+                guard values.isRegularFile==true,values.isSymbolicLink != true,(values.fileSize ?? Int.max)<=16_777_216 else {throw Failure(message:"图片副本无法读取，请重新加入原图")}
+                let data=try Data(contentsOf:local)
+                _ = try ImageCollection.validated(data)
+                let groupFolder:String
+                if let group=image.group {
+                    groupFolder=groupFolders[group.id] ?? "\(groupFolders.count+1)-"+name(group.name)
+                    groupFolders[group.id]=groupFolder
+                } else {groupFolder="未分组"}
+                let directory=folder.appendingPathComponent(groupFolder,isDirectory:true)
+                try fm.createDirectory(at:directory,withIntermediateDirectories:true)
+                let filename="\(index+1)-"+name(image.item.title)+"."+local.pathExtension
+                try data.write(to:directory.appendingPathComponent(filename),options:.atomic)
+                path=groupFolder+"/"+filename;exported+=1
+            }
+            sources.append(Source(id:image.item.id,title:image.item.title,author:image.item.author,source:image.item.source,group:image.group?.name,file:path,status:path != nil ? "已导出原图":image.item.error.isEmpty ? "原图尚未获取":image.item.error))
+        }
+        guard exported>0 else {throw Failure(message:"暂无可导出的原图，请等待抓取完成或重试")}
+        let encoder=JSONEncoder();encoder.outputFormatting=[.prettyPrinted,.sortedKeys,.withoutEscapingSlashes]
+        try encoder.encode(sources).write(to:folder.appendingPathComponent("来源信息.json"),options:.atomic)
+        let process=Process();process.executableURL=URL(fileURLWithPath:"/usr/bin/ditto")
+        process.arguments=["-c","-k","--keepParent",folder.path,archive.path]
+        process.standardOutput=FileHandle.nullDevice;process.standardError=FileHandle.nullDevice
+        try process.run();process.waitUntilExit()
+        guard process.terminationStatus==0,(try archive.resourceValues(forKeys:[.fileSizeKey]).fileSize ?? 0)>0 else {throw Failure(message:"打包失败，请检查输出位置和可用空间")}
+        if fm.fileExists(atPath:destination.path) {
+            let values=try destination.resourceValues(forKeys:[.isRegularFileKey,.isSymbolicLinkKey])
+            guard values.isRegularFile==true,values.isSymbolicLink != true else {throw Failure(message:"请选择普通 ZIP 文件的保存位置")}
+            _ = try fm.replaceItemAt(destination,withItemAt:archive)
+        } else {try fm.moveItem(at:archive,to:destination)}
+        return exported
+    }
+}
+
 @MainActor final class AestheticStore: ObservableObject {
     @Published private(set) var items=[Aesthetic]()
     @Published private(set) var grouping=AestheticGrouping()
+    @Published private(set) var isExporting=false
     @Published var feedback=""
     private let directory: URL
     private var tasks=[UUID:Task<Void,Never>]()
@@ -168,11 +243,13 @@ struct AestheticGrouping:Codable,Equatable {
             grouping=next;feedback="";return true
         } catch {feedback="分组保存失败，请检查存储权限";return false}
     }
-    @discardableResult func createGroup(_ raw:String)->UUID? {
+    @discardableResult func createGroup(_ raw:String,moving ids:Set<UUID>=[])->UUID? {
         let name=raw.trimmingCharacters(in:.whitespacesAndNewlines)
         guard !name.isEmpty,name.count<=32,grouping.groups.count<48 else {feedback="分组名称需为 1–32 个字，最多 48 组";return nil}
         var next=grouping;let id=UUID()
+        guard ids.isSubset(of:Set(items.map(\.id))) else {feedback="拖动的图片已变更，请重新选择";return nil}
         next.groups.append(AestheticGroup(id:id,name:name))
+        for item in ids {next.assignments[item.uuidString]=id}
         return saveGrouping(next) ? id:nil
     }
     func renameGroup(_ id:UUID,name raw:String) {
@@ -206,15 +283,17 @@ struct AestheticGrouping:Codable,Equatable {
               name.hasPrefix(item.id.uuidString+"."),let type=UTType(filenameExtension:URL(fileURLWithPath:name).pathExtension),type.conforms(to:.image) else {return nil}
         return directory.appendingPathComponent(name)
     }
-    func importFile(_ url:URL) {
+    func importFile(_ url:URL) {importFile(url,to:nil)}
+    func importFile(_ url:URL,to group:UUID?) {
+        guard group==nil || grouping.groups.contains(where:{$0.id==group}) else {return}
         let access=url.startAccessingSecurityScopedResource()
         defer {if access {url.stopAccessingSecurityScopedResource()}}
         guard url.isFileURL,let info=try? url.resourceValues(forKeys:[.isRegularFileKey,.isSymbolicLinkKey,.fileSizeKey]),
               info.isRegularFile==true,info.isSymbolicLink != true,(info.fileSize ?? Int.max)<=16_777_216,
               let data=try? Data(contentsOf:url) else {feedback="请拖入 16 MB 以内的图片";return}
-        importImage(data,title:url.deletingPathExtension().lastPathComponent,source:url)
+        importImage(data,title:url.deletingPathExtension().lastPathComponent,source:url,group:group)
     }
-    func importImage(_ data:Data,title:String="图片",source:URL?=nil) {
+    func importImage(_ data:Data,title:String="图片",source:URL?=nil,group:UUID?=nil) {
         guard items.count<120 else {feedback="最多保留 120 项";return}
         do {
             let type=try ImageCollection.validated(data),id=UUID()
@@ -225,11 +304,18 @@ struct AestheticGrouping:Codable,Equatable {
             let item=Aesthetic(id:id,title:String(title.prefix(240)),author:"",source:source ?? local,localName:name)
             items.insert(item,at:0)
             guard save() else {items.removeAll{$0.id==id};try? FileManager.default.removeItem(at:local);return}
-            feedback="";onAdd?()
+            feedback=""
+            if let group {moveImages(Set([id]),to:group)}
+            onAdd?()
         } catch {feedback="未能读取图片，请检查格式或大小"}
     }
-    func dragProvider(_ item:Aesthetic)->NSItemProvider {
-        guard let local=localURL(item),let data=try? Data(contentsOf:local),let type=try? ImageCollection.validated(data) else {return NSItemProvider()}
+    func dragProvider(_ item:Aesthetic,ids:Set<UUID>=[]) -> NSItemProvider {
+        let provider=NSItemProvider()
+        let valid=Set(items.map(\.id)).intersection(ids.isEmpty ? Set([item.id]):ids)
+        if let payload=try? JSONEncoder().encode(valid.sorted{$0.uuidString<$1.uuidString}) {
+            provider.registerDataRepresentation(forTypeIdentifier:AestheticArchive.dragType.identifier,visibility:.ownProcess) {complete in complete(payload,nil);return nil}
+        }
+        guard let local=localURL(item),let data=try? Data(contentsOf:local),let type=try? ImageCollection.validated(data) else {return provider}
         do {
             let exports=FileManager.default.temporaryDirectory.appendingPathComponent("local.flowcloud-image-exports",isDirectory:true)
             let old=(try? FileManager.default.contentsOfDirectory(at:exports,includingPropertiesForKeys:[.contentModificationDateKey])) ?? []
@@ -242,12 +328,51 @@ struct AestheticGrouping:Codable,Equatable {
             let name=String((title.isEmpty ? "审美素材":title).prefix(80))+"."+(type.preferredFilenameExtension ?? local.pathExtension)
             let exported=destination.appendingPathComponent(name)
             try data.write(to:exported,options:.atomic)
-            let provider=NSItemProvider();provider.suggestedName=name
+            provider.suggestedName=name
             provider.registerDataRepresentation(forTypeIdentifier:UTType.fileURL.identifier,visibility:.all) {complete in complete(exported.dataRepresentation,nil);return nil}
             provider.registerFileRepresentation(forTypeIdentifier:type.identifier,fileOptions:[],visibility:.all) {complete in complete(exported,false,nil);return nil}
             provider.registerDataRepresentation(forTypeIdentifier:type.identifier,visibility:.all) {complete in complete(data,nil);return nil}
             return provider
-        } catch {feedback="素材暂时无法拖出，请检查存储权限";return NSItemProvider()}
+        } catch {feedback="素材暂时无法拖出，请检查存储权限";return provider}
+    }
+    func loadDraggedImages(_ provider:NSItemProvider,completion:@escaping @MainActor (Set<UUID>)->Void) {
+        provider.loadDataRepresentation(forTypeIdentifier:AestheticArchive.dragType.identifier) {data,_ in
+            DispatchQueue.main.async {
+                guard let data,data.count<=8192,let ids=try? JSONDecoder().decode([UUID].self,from:data),!ids.isEmpty,ids.count<=120 else {self.feedback="未能读取拖动的图片";return}
+                completion(Set(ids))
+            }
+        }
+    }
+    var allImageIDs:Set<UUID> {Set(items.map(\.id))}
+    func receiveGroupDrop(_ providers:[NSItemProvider],to group:UUID?)->Bool {
+        let accepted=providers.filter{$0.hasItemConformingToTypeIdentifier(AestheticArchive.dragType.identifier) || $0.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier)}
+        guard group==nil || grouping.groups.contains(where:{$0.id==group}),!accepted.isEmpty else {return false}
+        for provider in accepted.prefix(120) {
+            if provider.hasItemConformingToTypeIdentifier(AestheticArchive.dragType.identifier) {
+                loadDraggedImages(provider) {ids in self.moveImages(ids,to:group)}
+            } else if provider.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier) {
+                provider.loadDataRepresentation(forTypeIdentifier:UTType.fileURL.identifier) {data,_ in
+                    DispatchQueue.main.async {
+                        guard let data,let url=URL(dataRepresentation:data,relativeTo:nil),url.isFileURL else {self.feedback="未能读取图片文件";return}
+                        self.importFile(url,to:group)
+                    }
+                }
+            }
+        }
+        return true
+    }
+    func exportImages(_ ids:Set<UUID>,to destination:URL) async {
+        guard !isExporting else {return}
+        let images=items.filter{ids.contains($0.id)}.map {item in
+            AestheticArchive.Image(item:item,local:localURL(item),group:grouping.groups.first{$0.id==grouping.group(for:item.id)})
+        }
+        guard !images.isEmpty else {feedback="没有可导出的图片";return}
+        isExporting=true;feedback="正在打包 \(images.count) 项…"
+        defer {isExporting=false}
+        do {
+            let count=try await Task.detached(priority:.userInitiated) {try AestheticArchive.write(images,to:destination)}.value
+            feedback=count==images.count ? "已导出 \(count) 张原图":"已导出 \(count) 张，\(images.count-count) 张未获取原图（见来源信息.json）"
+        } catch {feedback="导出失败："+error.localizedDescription}
     }
     @discardableResult private func save() -> Bool {
         do {
@@ -505,7 +630,25 @@ private struct AestheticAnchor:NSViewRepresentable {
 }
 
 private enum AestheticFilter:Equatable {case all,ungrouped,group(UUID)}
-enum AestheticAction:Equatable {case createGroup,upload,select}
+enum AestheticAction:Equatable {case createGroup,upload,select,export,exportAll}
+
+private struct AestheticGroupDrop:DropDelegate {
+    let store:AestheticStore
+    let destination:AestheticFilter
+    let enabled:Bool
+    @Binding var target:AestheticFilter?
+    func validateDrop(info:DropInfo)->Bool {enabled && info.hasItemsConforming(to:[AestheticArchive.dragType.identifier,UTType.fileURL.identifier])}
+    func dropEntered(info:DropInfo) {target=destination}
+    func dropExited(info:DropInfo) {if target==destination {target=nil}}
+    func dropUpdated(info:DropInfo)->DropProposal? {DropProposal(operation:info.hasItemsConforming(to:[AestheticArchive.dragType.identifier]) ? .move:.copy)}
+    func performDrop(info:DropInfo)->Bool {
+        target=nil
+        guard validateDrop(info:info) else {return false}
+        let group:UUID?
+        switch destination {case .group(let id):group=id;case .ungrouped:group=nil;case .all:return false}
+        return store.receiveGroupDrop(info.itemProviders(for:[AestheticArchive.dragType.identifier,UTType.fileURL.identifier]),to:group)
+    }
+}
 
 struct AestheticsView: View {
     @ObservedObject var store: AestheticStore
@@ -518,8 +661,11 @@ struct AestheticsView: View {
     var command:Binding<AestheticAction?>?
     @StateObject private var inspector=AestheticInspector()
     @State private var filter=AestheticFilter.all
+    @State private var dropTarget:AestheticFilter?
     @State private var selecting=false
     @State private var selected=Set<UUID>()
+    @State private var newGroupTarget=false
+    @State private var pendingGroupImages=Set<UUID>()
     @State private var groupDraft=""
     @State private var editingGroup:UUID?
     @State private var enteringGroup=false
@@ -532,8 +678,10 @@ struct AestheticsView: View {
         requestKeyboard()
         let panel=NSOpenPanel();panel.allowsMultipleSelection=true;panel.canChooseDirectories=false
         panel.allowedContentTypes=[.image];panel.prompt="上传图片"
+        let group:UUID?
+        if case .group(let id)=filter {group=id} else {group=nil}
         panel.beginSheetModal(for:owner) {response in
-            if response == .OK {panel.urls.forEach(store.importFile)}
+            if response == .OK {panel.urls.forEach{store.importFile($0,to:group)}}
             choosing=false;updateInteraction()
         }
     }
@@ -553,14 +701,42 @@ struct AestheticsView: View {
         }
     }
     private func updateInteraction() {interacting=editing || choosing || enteringGroup || inspector.activeID != nil}
-    private func editGroup(_ group:AestheticGroup?=nil) {
+    private var exportIDs:Set<UUID> {selecting ? selected:Set(visible.map(\.id))}
+    private var exportName:String {
+        if selecting {return "选中图片"}
+        if !search.isEmpty {return "筛选结果"}
+        switch filter {
+        case .all:return "全部"
+        case .ungrouped:return "未分组"
+        case .group(let id):return store.grouping.groups.first{$0.id==id}?.name ?? "分组"
+        }
+    }
+    private func chooseExport(all:Bool=false) {
+        let ids=all ? store.allImageIDs:exportIDs
+        let name=all ? "全部":exportName
+        guard !ids.isEmpty,!store.isExporting,!choosing else {return}
+        inspector.dismiss();choosing=true;updateInteraction();requestKeyboard()
+        let panel=NSSavePanel();panel.allowedContentTypes=[.zip];panel.canCreateDirectories=true
+        panel.nameFieldStringValue="审美-"+name.replacingOccurrences(of:"/",with:"-")+".zip";panel.prompt="导出"
+        panel.beginSheetModal(for:owner) {response in
+            choosing=false;updateInteraction()
+            guard response == .OK,let url=panel.url else {return}
+            Task {
+                let access=url.startAccessingSecurityScopedResource()
+                defer {if access {url.stopAccessingSecurityScopedResource()}}
+                await store.exportImages(ids,to:url)
+            }
+        }
+    }
+    private func editGroup(_ group:AestheticGroup?=nil,moving ids:Set<UUID>?=nil) {
+        pendingGroupImages=group == nil ? (ids ?? selected):[]
+        store.feedback=""
         inspector.dismiss();editingGroup=group?.id;groupDraft=group?.name ?? "";enteringGroup=true
         requestKeyboard();editing=true;updateInteraction()
     }
     private func saveGroup() {
         if let id=editingGroup {store.renameGroup(id,name:groupDraft)}
-        else if let id=store.createGroup(groupDraft) {
-            if !selected.isEmpty {store.moveImages(selected,to:id)}
+        else if let id=store.createGroup(groupDraft,moving:pendingGroupImages) {
             filter = .group(id)
         }
         if store.feedback.isEmpty {enteringGroup=false;editing=false;selected=[];selecting=false;updateInteraction()}
@@ -571,24 +747,29 @@ struct AestheticsView: View {
             Button(group.name) {store.moveImages(ids,to:group.id)}
         }
         Divider()
-        Button("新建分组…") {selected=ids;editGroup()}
+        Button("新建分组…") {editGroup(moving:ids)}
     }
-    private func groupLabel(_ title:String,count:Int?=nil,selected:Bool)->some View {
+    private func groupLabel(_ title:String,count:Int?=nil,selected:Bool,targeted:Bool=false)->some View {
         HStack(spacing:6) {
-            Text(title).font(.system(size:12,weight:selected ? .semibold:.regular)).foregroundStyle(selected ? Color.primary:Color.secondary)
+            Text(title).font(.system(size:12,weight:selected ? .semibold:.regular)).foregroundStyle(targeted ? Color.cloudAccent:selected ? Color.primary:Color.secondary)
             if let count {Text("\(count)").font(.system(size:11)).monospacedDigit().foregroundStyle(PanelTone.detail)}
         }.fixedSize().frame(height:28)
+    }
+    private func groupButton(_ title:String,count:Int,destination:AestheticFilter)->some View {
+        Button {filter=destination} label: {
+            groupLabel(title,count:count,selected:filter==destination,targeted:dropTarget==destination)
+                .overlay(alignment:.bottom) {if dropTarget==destination {Color.cloudAccent.frame(height:2)}}
+        }.contentShape(Rectangle())
+            .onDrop(of:[AestheticArchive.dragType.identifier,UTType.fileURL.identifier],delegate:AestheticGroupDrop(store:store,destination:destination,enabled:active,target:$dropTarget))
     }
     private var groups:some View {
         HStack(spacing:12) {
             ScrollView(.horizontal) {
                 HStack(spacing:16) {
                     Button {filter = .all} label:{groupLabel("全部",count:store.items.count,selected:filter == .all)}
-                    Button {filter = .ungrouped} label:{groupLabel("未分组",selected:filter == .ungrouped)}
+                    groupButton("未分组",count:store.items.filter{store.grouping.group(for:$0.id)==nil}.count,destination:.ungrouped)
                     ForEach(store.grouping.groups) {group in
-                        Button {filter = .group(group.id)} label: {
-                            groupLabel(group.name,count:store.items.filter{store.grouping.group(for:$0.id)==group.id}.count,selected:filter == .group(group.id))
-                        }
+                        groupButton(group.name,count:store.items.filter{store.grouping.group(for:$0.id)==group.id}.count,destination:.group(group.id))
                             .contextMenu {
                                 Button("重命名…") {editGroup(group)}
                                 Button("向前移动") {store.moveGroup(group.id,by:-1)}.disabled(store.grouping.groups.first?.id==group.id)
@@ -601,15 +782,38 @@ struct AestheticsView: View {
             if selecting {Menu("移动 \(selected.count)") {destinations(selected)}.disabled(selected.isEmpty)}
             Button(selecting ? "完成":"选择") {inspector.dismiss();selecting.toggle();selected=[]}.foregroundStyle(selecting ? Color.primary:Color.secondary)
             Button(action:chooseImages) {Image(systemName:"plus").font(PanelIcon.action).frame(width:24,height:28)}.help("上传图片").accessibilityLabel("上传图片")
-            Button {editGroup()} label:{Image(systemName:"folder.badge.plus").font(PanelIcon.action).frame(width:24,height:28)}.help("新建分组").accessibilityLabel("新建分组")
+            Button {editGroup()} label:{
+                Image(systemName:"folder.badge.plus").font(PanelIcon.action).frame(width:30,height:28)
+                    .background(Color.primary.opacity(newGroupTarget ? 0.15:0),in:RoundedRectangle(cornerRadius:8))
+                    .contentShape(Rectangle())
+            }.help("新建分组，或拖入图片建组").accessibilityLabel("新建分组")
+                .onDrop(of:[AestheticArchive.dragType.identifier],isTargeted:$newGroupTarget) {providers in
+                    guard active,!enteringGroup,let provider=providers.first else {return false}
+                    store.loadDraggedImages(provider) {ids in
+                        guard active,!enteringGroup else {return}
+                        editGroup(moving:ids)
+                    }
+                    return true
+                }
                 .popover(isPresented:$enteringGroup,attachmentAnchor:.rect(.bounds),arrowEdge:.bottom) {
                     VStack(alignment:.leading,spacing:12) {
                         Text(editingGroup==nil ? "新建分组":"重命名分组").font(RowTypography.title)
+                        if !pendingGroupImages.isEmpty {
+                            Text("保存后移入 \(pendingGroupImages.count) 张图片").foregroundStyle(.secondary)
+                        }
                         TextField("分组名称",text:$groupDraft).textFieldStyle(.plain).focused($editing).onSubmit(saveGroup)
                             .padding(10).background(Color.primary.opacity(0.06),in:RoundedRectangle(cornerRadius:12))
+                        if !store.feedback.isEmpty {Text(store.feedback).foregroundStyle(.secondary)}
                         HStack {Spacer();Button("取消") {enteringGroup=false};Button("保存",action:saveGroup)}.buttonStyle(QuietButton())
                     }.font(.system(size:12)).padding(16).frame(width:260)
                 }
+            if selecting || filter != .all || !search.isEmpty {
+                Button {chooseExport()} label:{Image(systemName:"square.and.arrow.up").font(PanelIcon.action).frame(width:24,height:28)}
+                    .disabled(exportIDs.isEmpty || store.isExporting).help("打包导出 · "+exportName).accessibilityLabel("打包导出").accessibilityValue(exportName)
+            }
+            Button(store.isExporting ? "打包中…":"导出全部") {chooseExport(all:true)}
+                .fixedSize().disabled(store.items.isEmpty || store.isExporting)
+                .help("将整个审美库按分组导出为 ZIP，忽略搜索和选择")
         }.font(.system(size:11,weight:.medium)).buttonStyle(QuietButton()).frame(height:28)
     }
     private func card(_ item:Aesthetic)->some View {
@@ -626,7 +830,7 @@ struct AestheticsView: View {
                     }
             }.buttonStyle(PanelCardButtonStyle(selected:selected.contains(item.id),radius:PanelGeometry.imageRadius)).accessibilityLabel("预览 "+item.title)
                 .background(AestheticAnchor(id:item.id,inspector:inspector))
-                .onDrag {store.dragProvider(item)}
+                .onDrag {inspector.dismiss();return store.dragProvider(item,ids:ids)}
                 .onHover {inspector.hover($0 && !selecting && active,item:item,url:store.localURL(item),owner:owner)}
             Text(item.title).font(RowTypography.title).lineLimit(1).truncationMode(.middle)
             HStack(spacing:6) {
@@ -653,7 +857,7 @@ struct AestheticsView: View {
     }
     var body: some View {
         VStack(spacing:12) {
-            if !store.grouping.groups.isEmpty || selecting || enteringGroup {groups}
+            groups
             if enteringLink {
                 HStack(spacing:8) {
                     TextField("Pinterest、花瓣或原图链接",text:$draft).textFieldStyle(.plain).focused($editing).onSubmit(addLink)
@@ -689,17 +893,21 @@ struct AestheticsView: View {
             Button("新建分组…") {editGroup()}
             Button("选择多张图片") {inspector.dismiss();selecting=true}
             Button("上传图片",action:chooseImages)
+            Button("导出全部图片…") {chooseExport(all:true)}.disabled(store.items.isEmpty || store.isExporting)
+            Button("打包导出 · "+exportName+"…") {chooseExport()}.disabled(exportIDs.isEmpty || store.isExporting)
             Button("粘贴图片链接") {if let raw=NSPasteboard.general.string(forType:.string) {store.add(raw)}}
             Button("输入图片链接") {enteringLink=true;requestKeyboard();editing=true}
             Button("清空审美收藏",action:store.clear)
         }.onChange(of:editing) {if editing {requestKeyboard()};updateInteraction()}
-            .onChange(of:enteringGroup) {if !enteringGroup {editing=false};updateInteraction()}
+            .onChange(of:enteringGroup) {if !enteringGroup {editing=false;pendingGroupImages=[]};updateInteraction()}
             .onChange(of:command?.wrappedValue) {
                 guard let action=command?.wrappedValue else {return}
                 switch action {
                 case .createGroup:editGroup()
                 case .upload:chooseImages()
                 case .select:inspector.dismiss();selecting=true
+                case .export:chooseExport()
+                case .exportAll:chooseExport(all:true)
                 }
                 command?.wrappedValue=nil
             }
@@ -712,7 +920,7 @@ struct AestheticsView: View {
                 selected.formIntersection(Set(store.items.map(\.id)))
                 if let id=inspector.activeID,!store.items.contains(where:{$0.id==id}) {inspector.dismiss()}
             }
-            .onChange(of:active) {if !active {inspector.dismiss(immediately:true);editing=false;enteringGroup=false;interacting=false}}
+            .onChange(of:active) {if !active {inspector.dismiss(immediately:true);editing=false;enteringGroup=false;dropTarget=nil;interacting=false}}
             .onDisappear {inspector.dismiss(immediately:true);interacting=false}
     }
 }
