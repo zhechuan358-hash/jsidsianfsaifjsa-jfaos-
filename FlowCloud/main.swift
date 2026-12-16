@@ -1299,6 +1299,25 @@ struct Wing:View {
     @ObservedObject private var connections = devicePresentation
     @ObservedObject private var converter = conversionStore
     private var automatic:[AutomaticTask] {m.automaticTasks.filter{$0.status == .active || $0.status == .waiting}}
+    @Environment(\.accessibilityReduceMotion) private var reduce
+    private var taskIndicator:some View {
+        let running=automatic.contains{$0.status == .active}
+        let tint:Color=running ? .mint:.orange
+        let label=automaticLabel ?? ""
+        return HStack(spacing:3) {
+            if running {ActivityGlyph(size:10,tint:tint)}
+            else {Image(systemName:"pause.fill").font(.system(size:8))}
+            Text(label).monospacedDigit().contentTransition(reduce ? .identity:.numericText())
+        }
+        .lineLimit(1).minimumScaleFactor(0.72)
+        .font(.system(size:10,weight:.semibold,design:.rounded))
+        .foregroundStyle(tint).padding(.horizontal,4).frame(height:19)
+        .background(tint.opacity(0.16),in:Capsule())
+        .animation(reduce ? nil:.smooth(duration:0.24),value:label)
+        .animation(reduce ? nil:.smooth(duration:0.24),value:running)
+        .accessibilityElement(children:.ignore)
+        .accessibilityLabel((running ? "进行中 ":"待处理 ")+label)
+    }
     private var automaticLabel:String? {
         guard let first=automatic.first else {return nil}
         if automatic.count>1 {return "\(automatic.count) 项"}
@@ -1356,7 +1375,8 @@ struct Wing:View {
             Color.clear.frame(width:m.gap)
             Group {
                 if recorder.active {RecordingClock(recorder:recorder).font(.system(size:11,weight:.medium,design:.rounded))}
-                else {Text(m.plan?.countLabel ?? m.reportedTasks.first?.plan.countLabel ?? automaticLabel ?? (m.fraction == nil ? (converter.busy ? "\(converter.pending.count) 项" : (m.hasNewContent && m.shelf && !m.files.isEmpty ? "\(m.files.count) 项" : m.power)) : m.detail))
+                else if m.plan == nil && m.reportedTasks.isEmpty && !automatic.isEmpty {taskIndicator}
+                else {Text(m.plan?.countLabel ?? m.reportedTasks.first?.plan.countLabel ?? (m.fraction == nil ? (converter.busy ? "\(converter.pending.count) 项" : (m.hasNewContent && m.shelf && !m.files.isEmpty ? "\(m.files.count) 项" : m.power)) : m.detail))
                         .font(.system(size:11,weight:.medium,design:.rounded)).monospacedDigit()
                 }
             }.foregroundStyle(Color.white).frame(width:44)
@@ -1380,10 +1400,14 @@ struct NotchSlide:ViewModifier,Animatable {
         set {progress=newValue}
     }
     func body(content:Content)->some View {
-        let t=min(1.12,max(-0.08,progress))
+        // Flatten into a rounded lip before the last few points slide behind the notch.
+        let t=min(1,max(0,progress))
+        let lip=max(0,1-t/0.42)
+        let lift=min(retreat,8)*lip*lip+max(0,retreat-8)*max(0,1-t/0.14)
         content
-            .offset(y:-retreat*(1-t))
-            .opacity(min(1,max(0,t*5)))
+            .scaleEffect(x:1-0.13*lip,y:0.48+0.52*t,anchor:.top)
+            .offset(y:-lift)
+            .opacity(min(1,t*10))
     }
 }
 struct PanelEntrance:ViewModifier,Animatable {
@@ -1391,8 +1415,10 @@ struct PanelEntrance:ViewModifier,Animatable {
     var stage:CGFloat
     var animatableData:CGFloat {get {progress} set {progress=newValue}}
     func body(content:Content)->some View {
-        let t=min(1,max(0,(progress-0.12-stage*0.08)/(0.88-stage*0.08)))
-        content.opacity(t).offset(y:(1-t)*8)
+        let start:CGFloat=0.20+stage*0.18
+        let t=min(1,max(0,(progress-start)/(1-start)))
+        content.opacity(t).scaleEffect(x:0.54+0.46*t,y:0.91+0.09*t,anchor:.top)
+            .offset(y:-(1-t)*(10+stage*16))
     }
 }
 struct NoticeSummary {
@@ -1611,8 +1637,86 @@ struct Cloud:View {
             }
         }.padding(.leading,PanelGrid.inset).padding(.trailing,PanelGrid.trailing)
     }
+    @State private var frontTaskID:String?
+    @State private var listMode=false
+
+    private func taskRow(_ task:AutomaticTask)->some View {
+        HStack(spacing:8) {
+            SourceIcon(source:Source(.application(task.bundleIdentifier)),size:20).frame(width:PanelGrid.slot)
+            Button {showAutomaticTaskInfo(task)} label: {automaticContent(task)}
+                .buttonStyle(QuietButton()).frame(maxWidth:.infinity,alignment:.leading)
+                .help("查看任务步骤").contextMenu {
+                    Button("查看步骤"){showAutomaticTaskInfo(task)}
+                    Button(task.destination.label){Source(task.destination).open(task.title,details:task.summary)}
+                }
+            NotificationRemoval(help:"移除显示，保留客户端原任务") {
+                m.dismissedAutomaticTasks[task.id]=task
+                m.automaticTasks.removeAll{$0.id==task.id}
+            }
+        }.modifier(NotificationRowStyle())
+    }
+
+    private func taskDeck(_ tasks:[AutomaticTask])->some View {
+        let index=tasks.firstIndex{$0.id==frontTaskID} ?? 0
+        let depth=min(2,tasks.count-1)
+        let cards=(0...depth).map{tasks[(index+$0)%tasks.count]}
+        return ZStack(alignment:.top) {
+            ForEach(cards) {task in
+                let level=cards.firstIndex{$0.id==task.id} ?? 0
+                ZStack(alignment:.bottom) {
+                    if level==0 {taskRow(task)}
+                    else {
+                        Button {frontTaskID=task.id} label:{
+                            HStack(spacing:7) {
+                                SourceIcon(source:Source(.application(task.bundleIdentifier)),size:15)
+                                Text(task.title).lineLimit(1).truncationMode(.middle)
+                                Spacer(minLength:4)
+                                Circle().fill(task.status == .active ? Color.mint:.orange).frame(width:6,height:6)
+                                Text(task.status.label).foregroundStyle(.secondary)
+                            }.font(.system(size:11,weight:.medium))
+                                .padding(.horizontal,14).frame(height:32).contentShape(Rectangle())
+                        }.buttonStyle(QuietButton()).help("切换到"+task.title)
+                    }
+                }
+                .frame(height:66,alignment:level==0 ? .center:.bottom)
+                .background(.background,in:RoundedRectangle(cornerRadius:16,style:.continuous))
+                .overlay(RoundedRectangle(cornerRadius:16,style:.continuous).strokeBorder(.primary.opacity(0.08)))
+                .shadow(color:.black.opacity(0.18),radius:5,y:2)
+                .padding(.horizontal,CGFloat(level)*9)
+                .offset(y:CGFloat(level)*32)
+                .zIndex(Double(-level))
+                .transition(reduce ? .opacity:.offset(x:48,y:-8).combined(with:.opacity))
+            }
+        }
+        .padding(.bottom,CGFloat(depth)*32)
+        .animation(reduce ? nil:.spring(response:0.38,dampingFraction:0.86),value:cards.map(\.id))
+    }
+
+    private func deckControls(_ tasks:[AutomaticTask])->some View {
+        let index=tasks.firstIndex{$0.id==frontTaskID} ?? 0
+        return HStack(spacing:6) {
+            Button {withAnimation(reduce ? nil:motion){listMode.toggle()}} label:{
+                Label(listMode ? "叠放":"列表",systemImage:listMode ? "square.stack":"list.bullet")
+                    .frame(minHeight:26)
+            }
+            Spacer()
+            if !listMode {
+                Button {frontTaskID=tasks[(index+tasks.count-1)%tasks.count].id} label:{
+                    Image(systemName:"chevron.left").frame(width:28,height:26).contentShape(Rectangle())
+                }.accessibilityLabel("上一项任务")
+                Text("\(index+1) / \(tasks.count)").monospacedDigit()
+                Button {frontTaskID=tasks[(index+1)%tasks.count].id} label:{
+                    Image(systemName:"chevron.right").frame(width:28,height:26).contentShape(Rectangle())
+                }.accessibilityLabel("下一项任务")
+            }
+        }.font(.system(size:12,weight:.medium)).buttonStyle(QuietButton()).padding(.horizontal,12)
+    }
+
     var activity:some View {
-        VStack(spacing:8) {
+        let tasks=displayedTasks
+        let multiple=tasks.count>1 && !showingTaskHistory
+        let stacked=multiple && !listMode
+        return VStack(spacing:8) {
             if m.activityFocus != nil {
                 Button("全部任务"){m.activityFocus=nil}.buttonStyle(QuietButton()).font(.system(size:11)).foregroundStyle(.secondary).frame(maxWidth:.infinity,alignment:.leading)
             }
@@ -1625,9 +1729,11 @@ struct Cloud:View {
                     NotificationRemoval(help:"移除进度记录，保留原任务") {try? FileManager.default.removeItem(at:m.planFile);m.plan=nil;m.lastSnapshot=nil}
                     }.modifier(NotificationRowStyle())
             }
+            if multiple {deckControls(tasks)}
+            if stacked {taskDeck(tasks)}
             ForEach(taskClients,id:\.self) {client in
                 let reports=m.reportedTasks.filter{taskClient($0.client)==client}
-                let automatic=displayedTasks.filter{taskClient($0.client)==client}
+                let automatic=tasks.filter{taskClient($0.client)==client}
                 let application=m.clients.first{taskClient($0.name)==client}
                 let source=Source(.application(automatic.first?.bundleIdentifier ?? application?.id ?? (client=="Codex" ? "com.openai.codex":client=="TRAE" ? "cn.trae.app":"com.openai.chat")))
                     VStack(spacing:8) {
@@ -1639,21 +1745,7 @@ struct Cloud:View {
                                 NotificationRemoval(help:"移除进度记录，保留原任务") {m.removeReportedTask(task)}
                             }.modifier(NotificationRowStyle())
                         }
-                        ForEach(automatic) {task in
-                            HStack(spacing:8) {
-                                SourceIcon(source:Source(.application(task.bundleIdentifier)),size:20).frame(width:PanelGrid.slot)
-                                Button {showAutomaticTaskInfo(task)} label: {automaticContent(task)}
-                                    .buttonStyle(QuietButton()).frame(maxWidth:.infinity,alignment:.leading)
-                                    .help("查看任务步骤").contextMenu {
-                                        Button("查看步骤"){showAutomaticTaskInfo(task)}
-                                        Button(task.destination.label){Source(task.destination).open(task.title,details:task.summary)}
-                                    }
-                                NotificationRemoval(help:"移除显示，保留客户端原任务") {
-                                    m.dismissedAutomaticTasks[task.id]=task
-                                    m.automaticTasks.removeAll{$0.id==task.id}
-                                }
-                            }.modifier(NotificationRowStyle())
-                        }
+                        if !stacked {ForEach(automatic) {task in taskRow(task)}}
                         if reports.isEmpty && automatic.isEmpty,let application {
                             HStack(spacing:8) {
                                 SourceIcon(source:source,size:20).frame(width:PanelGrid.slot)
@@ -2052,7 +2144,7 @@ struct Cloud:View {
             // One surface stays alive through banner, expansion and rapid reversals.
             ZStack(alignment:.top) {
                 content.frame(width:m.contentWidth).fixedSize(horizontal:false,vertical:true)
-                    .opacity(m.expanded ? 1:0)
+                    .opacity(reduce && !m.expanded ? 0:1)
                     .onGeometryChange(for:CGFloat.self){$0.size.height} action:{expandedHeight=$0}
                     .allowsHitTesting(m.expanded)
                     .accessibilityHidden(!m.expanded)
@@ -2082,12 +2174,15 @@ struct Cloud:View {
 
         .padding(.top,8)
         .clipped()
-        .animation(motion,value:m.expanded)
+        .animation(reduce || m.expanded ? motion:.timingCurve(0.32,0,0.24,1,duration:0.43),value:m.expanded)
         .animation(motion,value:m.banner)
         .animation(reduce ? .easeOut(duration:0.14):.spring(response:0.46,dampingFraction:0.86),value:connections.current?.id)
         .animation(.easeOut(duration:reduce ? 0.12:0.18),value:expandedHeight)
         .animation(reduce || m.resizing ? nil:motion,value:m.contentWidth)
         .onChange(of:m.contentWidth){positionPanel()}
+        .onChange(of:m.compactApplications){_,apps in
+            if let focus=m.activityFocus,!apps.contains(focus) {m.activityFocus=nil}
+        }
         .onChange(of:m.expanded){if !m.expanded {m.favoriteInteraction=false;m.searchInteraction=false;searching=false;flowPanel.resignKey()}}
         .onChange(of:m.section){query="";searching=false}
         .onChange(of:searching){if searching {NSApp.activate(ignoringOtherApps:true);flowPanel.makeKeyAndOrderFront(nil)};m.searchInteraction=searching}
