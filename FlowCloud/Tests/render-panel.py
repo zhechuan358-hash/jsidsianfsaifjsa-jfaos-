@@ -1,5 +1,5 @@
 from pathlib import Path
-import subprocess, tempfile
+import subprocess, tempfile, sys
 
 root=Path(__file__).resolve().parent.parent
 with tempfile.TemporaryDirectory(prefix='flowcloud-ui-') as temporary:
@@ -144,11 +144,37 @@ for (name,section,light) in [("本轮层级-亮",PanelSection.notifications,true
 }
 UserDefaults.standard.removeVolatileDomain(forName:UserDefaults.argumentDomain)
 '''
+    check_drag="--check-library-drag" in sys.argv
+    if check_drag:
+        # Keep the real panel and its event handling, but never order it on screen.
+        source=source[:source.index('struct Snapshot: View')] + r"""
+model.section = .aesthetics
+let host=PanelHostingView(rootView:Cloud(m:model))
+host.sizingOptions=[]
+flowPanel.setContentSize(NSSize(width:650,height:520))
+flowPanel.contentView=host
+MainActor.assumeIsolated {
+    let bitmap=NSBitmapImageRep(bitmapDataPlanes:nil,pixelsWide:24,pixelsHigh:12,bitsPerSample:8,samplesPerPixel:4,hasAlpha:true,isPlanar:false,colorSpaceName:.deviceRGB,bytesPerRow:0,bitsPerPixel:0)!
+    for i in 0..<4 {aestheticStore.importImage(bitmap.representation(using:.png,properties:[:])!,title:"Image \(i)")}
+}
+host.layoutSubtreeIfNeeded()
+RunLoop.main.run(until:Date().addingTimeInterval(0.6))
+host.layoutSubtreeIfNeeded()
+MainActor.assumeIsolated {checkLibraryDrag(flowPanel)}
+"""
+        source=source[:source.index("func track() {")] + "func track() {}\n" + source[source.index("func showPanel() {"):]
     swift=directory/'main.swift';swift.write_text(source)
     files=['ScreenRecorder.swift','ConversionEngine.swift','CompressionEngine.swift','Conversion.swift','DownloadShelf.swift','ClientTasks.swift','Favorites.swift','Aesthetics.swift','DropWell.swift','LiveActivities.swift','PanelTheme.swift','TaskReports.swift','BrowserCapture.swift','BrowserInbox.swift','LiquidSurface.swift','DeviceConnections.swift','DevicePresentation.swift','ActivityGlyph.swift','ThinScrollBar.swift','FluidTabs.swift','HoverContext.swift']
     # All collection data and background callbacks stay in this temporary fixture.
     aesthetic=directory/'Aesthetics.swift'
     aesthetic.write_text((root/'Aesthetics.swift').read_text().replace('AestheticStore()}','AestheticStore(directory:fixtureDirectory.appendingPathComponent("images"))}'))
+    if check_drag:
+        # Capture the naming request instead of presenting a popover.
+        original=aesthetic.read_text()
+        callback="receive:{editGroup(moving:$0)}"
+        assert original.count(callback)==1
+        aesthetic.write_text(original.replace(callback,"receive:{droppedForTest=$0}") +
+            (root/"Tests/LibraryDragCheck.swift").read_text())
     files.remove('Aesthetics.swift')
     devices=directory/'DeviceConnections.swift'
     devices.write_text((root/'DeviceConnections.swift').read_text().replace('@Published private(set) var connected:', '@Published var connected:').replace('@State private var arrived = false','@State private var arrived = true'))

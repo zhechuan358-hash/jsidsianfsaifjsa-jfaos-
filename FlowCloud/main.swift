@@ -616,6 +616,10 @@ let browserInbox = BrowserInbox { capture in
 }
 final class IslandPanel:NSPanel {
     var acceptsInput = false
+    override func sendEvent(_ event:NSEvent) {
+        if self === flowPanel, LibraryPointer.handle(event,in:self,enabled:model.expanded && model.section == .aesthetics) {return}
+        super.sendEvent(event)
+    }
     override var canBecomeKey: Bool { acceptsInput }
     override func constrainFrameRect(_ frameRect:NSRect,to screen:NSScreen?)->NSRect {frameRect}
 }
@@ -770,7 +774,7 @@ func track() {
     let overBridge=HoverPolicy.bridge(p,frame:r,expanded:model.expanded)
     let overCard=model.expanded && x<model.contentWidth/2 && y>=r.height+8 && y<=r.height+8+model.surfaceHeight
     let overPreview=(model.banner || devicePresentation.current != nil) && x<model.previewWidth/2 && y>=r.height+8 && y<=r.height+8+(model.banner ? 44:DevicePresentation.height)
-    let ignoresMouse = !overPreview && !overCard && !(overTrigger && y<=r.height) && !model.resizing
+    let ignoresMouse = !MainActor.assumeIsolated({ LibraryPointer.tracking }) && !overPreview && !overCard && !(overTrigger && y<=r.height) && !model.resizing
     if flowPanel.ignoresMouseEvents != ignoresMouse {flowPanel.ignoresMouseEvents=ignoresMouse}
     switch interaction.update(now:ProcessInfo.processInfo.systemUptime,trigger:overTrigger,card:overCard || overBridge || model.dragTarget || model.favoriteInteraction || model.searchInteraction || model.popupTracking || model.resizing || Date()<model.contentUntil,expanded:model.expanded,dragging:NSEvent.pressedMouseButtons != 0,hoverAllowed:hoverContext.allowed) {
     case .show: expand(true)

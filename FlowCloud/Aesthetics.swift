@@ -544,7 +544,7 @@ private struct AestheticDetail:View {
     func anchor(_ view:NSView,id:UUID) {anchors[id]=view}
     func unanchor(_ view:NSView,id:UUID) {if anchors[id] === view {anchors[id]=nil}}
     func hover(_ over:Bool,item:Aesthetic,url:URL?,owner:NSWindow) {
-        guard !pinned else {return}
+        guard !pinned,!LibraryPointer.tracking else {return}
         if !over,hoveredID != item.id {return}
         hoveredID=over ? item.id:nil
         hoverTask?.cancel();closeTask?.cancel()
@@ -574,9 +574,15 @@ private struct AestheticDetail:View {
         guard let anchor=anchors[item.id],let host=anchor.window,let screen=host.screen else {return}
         pinned=pin
         let visible=screen.visibleFrame,rect=host.convertToScreen(anchor.convert(anchor.bounds,to:nil))
-        let size=NSSize(width:min(420,visible.width-32),height:min(352,visible.height-32))
+        // A hover preview must never cover the draggable title or the group bar.
+        let bottom=libraryBounds.flatMap {view in
+            view.window?.convertToScreen(view.convert(view.bounds,to:nil)).minY
+        } ?? rect.minY
+        let room=bottom-visible.minY-28
+        guard pin || (room>=160 && !LibraryPointer.tracking && NSEvent.pressedMouseButtons==0) else {return}
+        let size=NSSize(width:min(420,visible.width-32),height:min(352,pin ? visible.height-32:room))
         let x=min(visible.maxX-size.width-16,max(visible.minX+16,rect.midX-size.width/2))
-        let below=rect.minY-12-size.height,above=rect.maxY+12
+        let below=(pin ? rect.minY:bottom)-12-size.height,above=rect.maxY+12
         let y=min(visible.maxY-size.height-16,max(visible.minY+16,below>=visible.minY+16 ? below:above))
         let target=NSRect(origin:NSPoint(x:x,y:y),size:size)
         let fresh=window==nil
@@ -613,7 +619,8 @@ private struct AestheticDetail:View {
     }
     func dismiss(immediately:Bool=false) {
         hoverTask?.cancel();closeTask?.cancel();pinned=false;hoveredID=nil
-        activeID=nil;monitors.forEach(NSEvent.removeMonitor);monitors=[]
+        if activeID != nil {activeID=nil}
+        monitors.forEach(NSEvent.removeMonitor);monitors=[]
         guard let panel=window else {return}
         window=nil
         if immediately {panel.parent?.removeChildWindow(panel);panel.orderOut(nil);return}
@@ -642,19 +649,51 @@ private struct AestheticAnchor:NSViewRepresentable {
 private enum AestheticFilter:Equatable {case all,ungrouped,group(UUID)}
 enum AestheticAction:Equatable {case createGroup,upload,select,export,exportAll}
 
-// Start the session on the image itself so a button or horizontal scroll view
-// cannot consume the initial mouse drag. Only the file is shared outside the app.
+// Capture the press before a scroll view or a button can claim the drag.
+@MainActor enum LibraryPointer {
+    private static weak var source:LibraryDrag.Source?
+    static var tracking:Bool {source?.start != nil}
+    static func handle(_ event:NSEvent,in window:NSWindow,enabled:Bool)->Bool {
+        switch event.type {
+        case .leftMouseDown:
+            source?.reset()
+            source=nil
+            guard enabled,window.attachedSheet==nil else {return false}
+            let point=event.locationInWindow
+            source=LibraryDrag.Source.live.allObjects.first {view in
+                guard view.window === window,!view.isHiddenOrHasHiddenAncestor,
+                      let area=view.config?.inspector.libraryBounds,
+                      area.bounds.contains(area.convert(point,from:nil)) else {return false}
+                return AestheticArchive.containsDrop(view.convert(point,from:nil),bounds:view.bounds,visible:view.visibleRect)
+            }
+            guard let source else {return false}
+            source.mouseDown(with:event)
+        case .leftMouseDragged,.leftMouseUp:
+            guard let current=source,current.window === window else {return false}
+            if !enabled {current.reset();source=nil;return true}
+            if event.type == .leftMouseUp {source=nil;current.mouseUp(with:event)}
+            else {current.mouseDragged(with:event)}
+        default:return false
+        }
+        return true
+    }
+}
+
 private struct LibraryDrag:NSViewRepresentable {
     let item:Aesthetic
     let ids:Set<UUID>
     let inspector:AestheticInspector
     let store:AestheticStore
     let click:()->Void
-    let begin:()->Void
-    func makeNSView(context:Context)->Source {Source()}
+    func makeNSView(context:Context)->Source {
+        let source=Source()
+        Source.live.add(source)
+        return source
+    }
     func updateNSView(_ view:Source,context:Context) {view.config=self}
 
     final class Source:NSView,NSDraggingSource {
+        static let live=NSHashTable<Source>.weakObjects()
         var config:LibraryDrag?
         var start:NSPoint?
         private var moving=Set<UUID>()
@@ -666,7 +705,7 @@ private struct LibraryDrag:NSViewRepresentable {
                     view.config?.enabled == true && AestheticArchive.containsDrop(view.convert(point,from:nil),bounds:view.bounds,visible:view.visibleRect)
             }
         }
-        private func reset() {
+        func reset() {
             target?.config?.hover(false);target=nil
             ghost?.removeFromSuperview();ghost=nil
             start=nil;moving=[]
@@ -679,7 +718,11 @@ private struct LibraryDrag:NSViewRepresentable {
         override func hitTest(_ point:NSPoint)->NSView? {
             NSApp.currentEvent?.type == .rightMouseDown ? nil:super.hitTest(point)
         }
-        override func mouseDown(with event:NSEvent) {reset();start=event.locationInWindow}
+        override func mouseDown(with event:NSEvent) {
+            reset()
+            start=event.locationInWindow
+            config?.inspector.dismiss(immediately:true)
+        }
         override func mouseUp(with event:NSEvent) {
             guard start != nil else {return}
             let ids=moving,drop=destination(at:event.locationInWindow)
@@ -692,7 +735,7 @@ private struct LibraryDrag:NSViewRepresentable {
             guard let config,let origin=start,let host=window?.contentView else {return}
             if moving.isEmpty {
                 guard hypot(point.x-origin.x,point.y-origin.y)>3 else {return}
-                moving=config.ids;config.begin()
+                moving=config.ids
                 let preview=NSImageView(frame:NSRect(x:0,y:0,width:58,height:46))
                 preview.image=config.store.localURL(config.item).flatMap(ImageCollection.cachedThumbnail) ?? NSImage(systemSymbolName:"photo",accessibilityDescription:nil)
                 preview.imageScaling = .scaleProportionallyUpOrDown
@@ -803,6 +846,9 @@ struct AestheticsView: View {
         }
     }
     private func updateInteraction() {interacting=editing || choosing || enteringGroup || inspector.activeID != nil}
+    static func toggleAll(_ selected:Set<UUID>,in scope:Set<UUID>)->Set<UUID> {
+        selected == scope ? []:scope
+    }
     private var exportIDs:Set<UUID> {selecting ? selected:Set(visible.map(\.id))}
     private var exportName:String {
         if selecting {return "选中图片"}
@@ -931,9 +977,15 @@ struct AestheticsView: View {
                     }
             }.frame(height:30)
             HStack(spacing:8) {
-                if selecting {Menu("移动 \(selected.count)") {destinations(selected)}.disabled(selected.isEmpty)}
+                if selecting {
+                    let scope=Set(visible.map(\.id))
+                    let allSelected = !scope.isEmpty && selected == scope
+                    Button(allSelected ? "取消全选":"全选") {selected=Self.toggleAll(selected,in:scope)}
+                        .fixedSize().disabled(scope.isEmpty).foregroundStyle(Color.primary)
+                    Menu("移动 \(selected.count)") {destinations(selected)}.disabled(selected.isEmpty).fixedSize()
+                }
                 Button(selecting ? "完成":"选择") {inspector.dismiss();selecting.toggle();selected=[]}.foregroundStyle(selecting ? Color.primary:Color.secondary)
-                Button(action:chooseImages) {Label("上传",systemImage:"photo.badge.plus").fixedSize().frame(height:26)}.help("上传图片").accessibilityLabel("上传图片")
+                if !selecting {Button(action:chooseImages) {Label("上传",systemImage:"photo.badge.plus").fixedSize().frame(height:26)}.help("上传图片").accessibilityLabel("上传图片")}
                 Spacer(minLength:0)
                 if selecting || filter != .all || !search.isEmpty {
                     Button {chooseExport()} label:{Image(systemName:"square.and.arrow.up").font(PanelIcon.action).frame(width:24,height:28)}
@@ -961,7 +1013,6 @@ struct AestheticsView: View {
                     }
             }.buttonStyle(PanelCardButtonStyle(selected:selected.contains(item.id),radius:PanelGeometry.imageRadius)).accessibilityLabel("预览 "+item.title)
                 .background(AestheticAnchor(id:item.id,inspector:inspector))
-                .overlay {LibraryDrag(item:item,ids:ids,inspector:inspector,store:store,click:open,begin:{inspector.dismiss(immediately:true)})}
                 .onHover {inspector.hover($0 && !selecting && active,item:item,url:store.localURL(item),owner:owner)}
             Text(item.title).font(RowTypography.title).lineLimit(1).truncationMode(.middle)
             HStack(spacing:6) {
@@ -978,6 +1029,11 @@ struct AestheticsView: View {
                 }
         }.padding(PanelGeometry.inset).frame(maxWidth:.infinity,alignment:.leading)
             .modifier(PanelCardSurface(selected:inspector.activeID==item.id || selected.contains(item.id)))
+            .overlay(alignment:.top) {
+                // Leave the bottom row available for retry and delete.
+                LibraryDrag(item:item,ids:ids,inspector:inspector,store:store,click:open)
+                    .padding(.bottom,PanelGeometry.inset+24)
+            }
             .contextMenu {
                 Menu("移至分组") {destinations(ids)}
                 Button("打开来源") {NSWorkspace.shared.open(item.source)}
@@ -1059,8 +1115,8 @@ struct AestheticsView: View {
             .onChange(of:store.grouping.groups) {
                 if case .group(let id)=filter,!store.grouping.groups.contains(where:{$0.id==id}) {filter = .ungrouped}
             }
-            .onChange(of:store.items.map(\.id)) {
-                selected.formIntersection(Set(store.items.map(\.id)))
+            .onChange(of:visible.map(\.id)) {_,ids in
+                selected.formIntersection(Set(ids))
                 if let id=inspector.activeID,!store.items.contains(where:{$0.id==id}) {inspector.dismiss()}
             }
             .onChange(of:active) {if !active {inspector.dismiss(immediately:true);editing=false;enteringGroup=false;dropTarget=nil;interacting=false}}
