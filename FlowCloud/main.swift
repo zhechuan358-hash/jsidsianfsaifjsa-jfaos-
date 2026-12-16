@@ -428,9 +428,10 @@ final class Monitor: ObservableObject {
     var surfaceHeight:CGFloat = 132
     var hasActivity:Bool { plan != nil || chat || fraction != nil || !reportedTasks.isEmpty || !automaticTasks.isEmpty }
     var hasOngoingActivity:Bool {plan != nil || chat || fraction != nil || !reportedTasks.isEmpty || automaticTasks.contains{$0.status == .active || $0.status == .waiting}}
-    var triggerWidth:CGFloat { gap+100 }
+    var wingWidth:CGFloat {compactApplications.isEmpty ? 44:72}
+    var triggerWidth:CGFloat {gap+12+2*wingWidth}
     var neckWidth:CGFloat {triggerWidth-12-2*min(13,bar/2)}
-    var previewWidth:CGFloat {min(contentWidth,triggerWidth)}
+    var previewWidth:CGFloat {min(contentWidth,max(280,triggerWidth))}
     @Published var busy = false
     @Published var unavailable = Set<UInt32>()
     @Published var power = "—"; @Published var cpu = "—"; @Published var disk = "—"
@@ -629,7 +630,7 @@ final class Trigger:NSButton {
     override func mouseDown(with event:NSEvent) {
         let point=convert(event.locationInWindow,from:nil)
         let tasks=model.automaticTasks.filter{$0.status == .active || $0.status == .waiting}
-        if !screenRecorder.active,tasks.count>1,model.plan==nil,model.reportedTasks.isEmpty,
+        if !screenRecorder.active,!model.banner,tasks.count>1,model.plan==nil,model.reportedTasks.isEmpty,
            let index=TaskIconLayout.index(point:point,bar:model.bar,count:model.compactApplications.count) {
             interaction.open(now:ProcessInfo.processInfo.systemUptime,allowance:0.5)
             expand(true)
@@ -1016,14 +1017,14 @@ struct SourceIcon:View {
     @State private var icon:NSImage?
     var body:some View {
         Group {
-            if let image=icon {Image(nsImage:image).resizable().interpolation(.high)}
+            if let image=icon {Image(nsImage:image).resizable().interpolation(.high).scaledToFit()}
             else {
                 ZStack {
                     RoundedRectangle(cornerRadius:size*0.27,style:.continuous).fill(source.tint.opacity(0.16))
                     Image(systemName:source.symbol).font(.system(size:size*0.51,weight:.medium)).foregroundStyle(source.tint)
                 }
             }
-        }.frame(width:size,height:size).accessibilityHidden(true)
+        }.frame(width:size,height:size).fixedSize().accessibilityHidden(true)
         .onChange(of:source,initial:true){_,new in
             icon=new.icon
         }
@@ -1306,7 +1307,7 @@ struct Wing:View {
         let label=automaticLabel ?? ""
         return HStack(spacing:3) {
             if running {ActivityGlyph(size:10,tint:tint)}
-            else {Image(systemName:"pause.fill").font(.system(size:8))}
+            else {Image(systemName:"clock").font(.system(size:10))}
             Text(label).monospacedDigit().contentTransition(reduce ? .identity:.numericText())
         }
         .lineLimit(1).minimumScaleFactor(0.72)
@@ -1320,14 +1321,19 @@ struct Wing:View {
     }
     private var automaticLabel:String? {
         guard let first=automatic.first else {return nil}
-        if automatic.count>1 {return "\(automatic.count) 项"}
+        if automatic.count>1 {
+            let active=automatic.filter{$0.status == .active}.count
+            if active==0 {return "\(automatic.count)项待处理"}
+            if active==automatic.count {return "\(active)项运行"}
+            return "\(active)运行 \(automatic.count-active)待"
+        }
         return first.steps.isEmpty ? first.status.label:"\(first.completedSteps)/\(first.steps.count)"
     }
     var body:some View {
         HStack(spacing:0){
             Group {
                 if recorder.active {Image(systemName:"stop.circle.fill").font(.system(size:20)).foregroundStyle(.red)}
-                else if m.showingAppNotice && m.banner && !m.hasOngoingActivity && !converter.busy,let latest=m.preview {SourceIcon(source:latest.source,size:20)}
+                else if m.banner,let latest=m.preview {NoticeIcon(entry:latest,size:20).foregroundStyle(.white)}
                 else if automatic.count>1,m.plan==nil,m.reportedTasks.isEmpty {
                     TaskIconStack(tasks:automatic,applications:m.compactApplications)
                 }
@@ -1340,19 +1346,12 @@ struct Wing:View {
                         .overlay(Circle().trim(from:0,to:CGFloat(report.plan.current)/CGFloat(report.plan.steps.count))
                         .stroke(.white,style:StrokeStyle(lineWidth:1.6,lineCap:.round)).rotationEffect(.degrees(-90)).padding(-2))
                 } else if let task=automatic.first {
-                    ActivityGlyph(size:20,active:task.status == .active,tint:.white)
-                        .overlay {
-                            if !task.steps.isEmpty {
-                                Circle().trim(from:0,to:CGFloat(task.completedSteps)/CGFloat(task.steps.count))
-                                    .stroke(.white,style:StrokeStyle(lineWidth:1.6,lineCap:.round)).rotationEffect(.degrees(-90)).padding(-2)
-                            }
-                        }
+                    SourceIcon(source:Source(.application(task.bundleIdentifier)),size:20)
                 } else if m.chat {ActivityGlyph(size:21,tint:.white)}
                 else if m.fraction != nil && (!m.task.isEmpty || m.paused == nil) {ActivityGlyph(size:20,tint:.white)}
                 else if m.fraction != nil {SourceIcon(source:m.activeSource,size:20)}
                 else if converter.busy {ActivityGlyph(size:20,tint:.white)}
                 else if let feedback=m.feedback {NoticeIcon(entry:feedback,size:16)}
-                else if m.banner, let latest=m.preview {NoticeIcon(entry:latest,size:16)}
                 else if !m.expanded, let event=connections.current {
                     Image(systemName:event.device.symbol).font(.system(size:17,weight:.medium)).foregroundStyle(.white)
                 }
@@ -1369,17 +1368,21 @@ struct Wing:View {
                         .symbolRenderingMode(.palette).foregroundStyle(m.messages.isEmpty ? Color.white.opacity(0.76):Color.white,.white)
                         .font(.system(size:12,weight:.medium))
                 }
-            }.frame(width:44).overlay {
-                if let feedback=m.feedback {EventPulse(started:feedback.time).id(feedback.id)}
+            }.frame(width:m.wingWidth).overlay {
+                if !m.banner,let feedback=m.feedback {EventPulse(started:feedback.time).id(feedback.id)}
             }.help(recorder.active ? "停止录屏":m.feedback?.text ?? "当前状态")
             Color.clear.frame(width:m.gap)
             Group {
                 if recorder.active {RecordingClock(recorder:recorder).font(.system(size:11,weight:.medium,design:.rounded))}
+                else if m.banner,let entry=m.preview {
+                    Text(entry.notificationKey != nil ? "新消息":NoticeSummary(entry).status ?? "提醒")
+                        .font(.system(size:11,weight:.medium)).lineLimit(1).minimumScaleFactor(0.8)
+                }
                 else if m.plan == nil && m.reportedTasks.isEmpty && !automatic.isEmpty {taskIndicator}
                 else {Text(m.plan?.countLabel ?? m.reportedTasks.first?.plan.countLabel ?? (m.fraction == nil ? (converter.busy ? "\(converter.pending.count) 项" : (m.hasNewContent && m.shelf && !m.files.isEmpty ? "\(m.files.count) 项" : m.power)) : m.detail))
                         .font(.system(size:11,weight:.medium,design:.rounded)).monospacedDigit()
                 }
-            }.foregroundStyle(Color.white).frame(width:44)
+            }.foregroundStyle(Color.white).frame(width:m.wingWidth)
         }.padding(.horizontal,6).frame(height:m.bar).background(.black,in:NotchSilhouette())
         .animation(.easeOut(duration:0.18),value:m.hasActivity)
     }
@@ -1475,12 +1478,12 @@ private struct NoticeIcon:View {
     var body:some View {
         Group {
             if entry.notificationKey != nil || entry.source.group != "local.flowcloud" {
-                SourceIcon(source:entry.source,size:min(size,16))
+                SourceIcon(source:entry.source,size:size)
             } else {
                 Image(systemName:entry.source.symbol=="externaldrive.fill" ? "externaldrive":entry.source.symbol)
                     .font(.system(size:min(size,16),weight:.regular)).foregroundStyle(.secondary)
             }
-        }.frame(width:size,height:size).accessibilityHidden(true)
+        }.frame(width:size,height:size).fixedSize().accessibilityHidden(true)
     }
 }
 
@@ -1514,8 +1517,17 @@ private struct NoticeLabel:View {
     let entry:Entry
     var body:some View {
         HStack(spacing:8) {
-            NoticeIcon(entry:entry)
-            NoticeText(summary:NoticeSummary(entry),compact:true)
+            let summary=NoticeSummary(entry)
+            if entry.notificationKey != nil,let app=summary.context {
+                VStack(alignment:.leading,spacing:2) {
+                    Text(summary.detail == nil ? app:app+" · "+summary.title)
+                        .font(RowTypography.caption).foregroundStyle(.secondary)
+                    Text(summary.detail ?? summary.title).font(RowTypography.title)
+                }.lineLimit(1).frame(maxWidth:.infinity,alignment:.leading)
+            } else {
+                NoticeIcon(entry:entry)
+                NoticeText(summary:summary,compact:true)
+            }
             Image(systemName:"chevron.right").font(.system(size:9,weight:.regular)).foregroundStyle(.tertiary)
         }.padding(.horizontal,16).frame(height:44)
             .accessibilityElement(children:.ignore).accessibilityLabel(entry.text)
@@ -1658,37 +1670,30 @@ struct Cloud:View {
 
     private func taskDeck(_ tasks:[AutomaticTask])->some View {
         let index=tasks.firstIndex{$0.id==frontTaskID} ?? 0
-        let depth=min(2,tasks.count-1)
-        let cards=(0...depth).map{tasks[(index+$0)%tasks.count]}
-        return ZStack(alignment:.top) {
+        let offsets=tasks.count==2 ? [0,1]:[-1,0,1]
+        let cards=offsets.map{tasks[(index+$0+tasks.count)%tasks.count]}
+        return VStack(spacing:6) {
             ForEach(cards) {task in
-                let level=cards.firstIndex{$0.id==task.id} ?? 0
-                ZStack(alignment:.bottom) {
-                    if level==0 {taskRow(task)}
+                let selected=task.id==tasks[index].id
+                Group {
+                    if selected {taskRow(task)}
                     else {
                         Button {frontTaskID=task.id} label:{
-                            HStack(spacing:7) {
-                                SourceIcon(source:Source(.application(task.bundleIdentifier)),size:15)
+                            HStack(spacing:8) {
+                                SourceIcon(source:Source(.application(task.bundleIdentifier)),size:18)
                                 Text(task.title).lineLimit(1).truncationMode(.middle)
                                 Spacer(minLength:4)
-                                Circle().fill(task.status == .active ? Color.mint:.orange).frame(width:6,height:6)
-                                Text(task.status.label).foregroundStyle(.secondary)
-                            }.font(.system(size:11,weight:.medium))
-                                .padding(.horizontal,14).frame(height:32).contentShape(Rectangle())
-                        }.buttonStyle(QuietButton()).help("切换到"+task.title)
+                                Text(task.status.label).foregroundStyle(.secondary).fixedSize()
+                            }.font(.system(size:12,weight:.medium))
+                                .padding(.horizontal,12).frame(height:32).contentShape(Capsule())
+                                .background(.primary.opacity(0.06),in:Capsule())
+                        }.buttonStyle(QuietButton()).help("展开"+task.title)
                     }
                 }
-                .frame(height:66,alignment:level==0 ? .center:.bottom)
-                .background(.background,in:RoundedRectangle(cornerRadius:16,style:.continuous))
-                .overlay(RoundedRectangle(cornerRadius:16,style:.continuous).strokeBorder(.primary.opacity(0.08)))
-                .shadow(color:.black.opacity(0.18),radius:5,y:2)
-                .padding(.horizontal,CGFloat(level)*9)
-                .offset(y:CGFloat(level)*32)
-                .zIndex(Double(-level))
-                .transition(reduce ? .opacity:.offset(x:48,y:-8).combined(with:.opacity))
+                .padding(.horizontal,selected ? 0:18)
+                .transition(.opacity)
             }
         }
-        .padding(.bottom,CGFloat(depth)*32)
         .animation(reduce ? nil:.spring(response:0.38,dampingFraction:0.86),value:cards.map(\.id))
     }
 
@@ -1696,7 +1701,7 @@ struct Cloud:View {
         let index=tasks.firstIndex{$0.id==frontTaskID} ?? 0
         return HStack(spacing:6) {
             Button {withAnimation(reduce ? nil:motion){listMode.toggle()}} label:{
-                Label(listMode ? "叠放":"列表",systemImage:listMode ? "square.stack":"list.bullet")
+                Label(listMode ? "聚焦":"列表",systemImage:listMode ? "rectangle.center.inset.filled":"list.bullet")
                     .frame(minHeight:26)
             }
             Spacer()
@@ -1704,7 +1709,7 @@ struct Cloud:View {
                 Button {frontTaskID=tasks[(index+tasks.count-1)%tasks.count].id} label:{
                     Image(systemName:"chevron.left").frame(width:28,height:26).contentShape(Rectangle())
                 }.accessibilityLabel("上一项任务")
-                Text("\(index+1) / \(tasks.count)").monospacedDigit()
+                Text("任务 \(index+1) / \(tasks.count)").monospacedDigit()
                 Button {frontTaskID=tasks[(index+1)%tasks.count].id} label:{
                     Image(systemName:"chevron.right").frame(width:28,height:26).contentShape(Rectangle())
                 }.accessibilityLabel("下一项任务")
@@ -1715,7 +1720,7 @@ struct Cloud:View {
     var activity:some View {
         let tasks=displayedTasks
         let multiple=tasks.count>1 && !showingTaskHistory
-        let stacked=multiple && !listMode
+        let focused=multiple && !listMode
         return VStack(spacing:8) {
             if m.activityFocus != nil {
                 Button("全部任务"){m.activityFocus=nil}.buttonStyle(QuietButton()).font(.system(size:11)).foregroundStyle(.secondary).frame(maxWidth:.infinity,alignment:.leading)
@@ -1730,7 +1735,7 @@ struct Cloud:View {
                     }.modifier(NotificationRowStyle())
             }
             if multiple {deckControls(tasks)}
-            if stacked {taskDeck(tasks)}
+            if focused {taskDeck(tasks)}
             ForEach(taskClients,id:\.self) {client in
                 let reports=m.reportedTasks.filter{taskClient($0.client)==client}
                 let automatic=tasks.filter{taskClient($0.client)==client}
@@ -1745,7 +1750,7 @@ struct Cloud:View {
                                 NotificationRemoval(help:"移除进度记录，保留原任务") {m.removeReportedTask(task)}
                             }.modifier(NotificationRowStyle())
                         }
-                        if !stacked {ForEach(automatic) {task in taskRow(task)}}
+                        if !focused {ForEach(automatic) {task in taskRow(task)}}
                         if reports.isEmpty && automatic.isEmpty,let application {
                             HStack(spacing:8) {
                                 SourceIcon(source:source,size:20).frame(width:PanelGrid.slot)
@@ -2180,6 +2185,7 @@ struct Cloud:View {
         .animation(.easeOut(duration:reduce ? 0.12:0.18),value:expandedHeight)
         .animation(reduce || m.resizing ? nil:motion,value:m.contentWidth)
         .onChange(of:m.contentWidth){positionPanel()}
+        .onChange(of:m.triggerWidth){positionPanel()}
         .onChange(of:m.compactApplications){_,apps in
             if let focus=m.activityFocus,!apps.contains(focus) {m.activityFocus=nil}
         }
@@ -2311,9 +2317,9 @@ final class MenuActions: NSObject {
     @objc func hitNotch(){
         let r=hitPanel.frame
         if let event=NSApp.currentEvent, event.type == .leftMouseUp,
-           NSEvent.mouseLocation.x<r.minX+50 {
+           NSEvent.mouseLocation.x<r.minX+6+model.wingWidth {
             if screenRecorder.active {screenRecorder.stop();return}
-            if model.showingAppNotice && model.banner && !model.hasOngoingActivity && !conversionStore.busy,let notice=model.preview {
+            if model.banner,let notice=model.preview {
                 notice.source.open(notice.text,details:notice.details,notificationApp:notice.notificationKey?.bundleIdentifier)
                 return
             }

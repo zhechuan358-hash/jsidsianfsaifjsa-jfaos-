@@ -1,39 +1,33 @@
 import SwiftUI
 
 enum TaskIconLayout {
-    static func center(_ index:Int,count:Int)->CGFloat {22 + CGFloat(index)*11 - CGFloat(min(3,count)-1)*5.5}
+    static let width:CGFloat=72
+    static let size:CGFloat=20
+    static func center(_ index:Int,count:Int)->CGFloat {
+        width/2 + (CGFloat(index)-CGFloat(min(3,count)-1)/2)*23
+    }
     static func index(point:CGPoint,bar:CGFloat,count:Int)->Int? {
-        guard count>0,point.x>=6,point.x<50,abs(point.y-bar/2)<=12 else {return nil}
-        let local=point.x-6
-        // The frontmost icon owns the overlap that it visibly covers.
-        return (0..<min(3,count)).reversed().first {abs(local-center($0,count:count))<=11}
+        guard count>0,abs(point.y-bar/2)<=size/2 else {return nil}
+        return (0..<min(3,count)).first {abs(point.x-6-center($0,count:count))<=size/2}
     }
 }
 
 struct TaskIconStack:View {
     let tasks:[AutomaticTask]
     let applications:[String]
-    private func icon(_ id:String,count:Int,active:Bool)->some View {
-        let base=SourceIcon(source:Source(.application(id)),size:22)
-            .clipShape(RoundedRectangle(cornerRadius:5,style:.continuous))
-            .overlay(RoundedRectangle(cornerRadius:5,style:.continuous).stroke(.black,lineWidth:1.5))
-        return base.overlay(alignment:.bottomTrailing) {
-            if count>1 {Text("\(count)").font(.system(size:7,weight:.semibold)).foregroundStyle(.white).frame(minWidth:10,minHeight:10).background(.black,in:Circle()).offset(x:3,y:2)}
-        }.opacity(active ? 1:0.6)
-    }
     var body:some View {
         ZStack {
             ForEach(Array(applications.prefix(3).enumerated()),id:\.element) {index,id in
                 let items=tasks.filter{$0.bundleIdentifier==id}
                 let active=items.contains{$0.status == .active}
                 let name=items.first?.client ?? id
-                icon(id,count:items.count,active:active)
-                    .offset(x:TaskIconLayout.center(index,count:applications.count)-22)
+                SourceIcon(source:Source(.application(id)),size:TaskIconLayout.size)
+                    .offset(x:TaskIconLayout.center(index,count:applications.count)-TaskIconLayout.width/2)
                     .zIndex(Double(index))
                     .help(name+" · \(items.count) 项 · "+(active ? "进行中":"待处理"))
                     .accessibilityLabel(name+"，\(items.count) 项任务，"+(active ? "进行中":"待处理"))
             }
-        }.frame(width:44,height:28)
+        }.frame(width:TaskIconLayout.width,height:TaskIconLayout.size)
     }
 }
 
