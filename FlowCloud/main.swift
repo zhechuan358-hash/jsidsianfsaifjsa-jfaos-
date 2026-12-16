@@ -1691,11 +1691,11 @@ struct Cloud:View {
                                 SourceIcon(source:Source(.application(task.bundleIdentifier)),size:18)
                                 Text(task.title).lineLimit(1).truncationMode(.middle)
                                 Spacer(minLength:4)
-                                Text(task.status.label).foregroundStyle(.secondary).fixedSize()
+                                if task.status == .waiting {Text(task.status.label).foregroundStyle(.secondary).fixedSize()}
                             }.font(.system(size:12,weight:.medium))
                                 .padding(.horizontal,12).frame(height:32).contentShape(Capsule())
                                 .background(.primary.opacity(0.06),in:Capsule())
-                        }.buttonStyle(QuietButton()).help("展开"+task.title)
+                        }.buttonStyle(QuietButton()).help("展开"+task.title).accessibilityValue(task.status.label)
                     }
                 }
                 .padding(.horizontal,selected ? 0:18)
@@ -1717,7 +1717,6 @@ struct Cloud:View {
                 Button {frontTaskID=tasks[(index+tasks.count-1)%tasks.count].id} label:{
                     Image(systemName:"chevron.left").frame(width:28,height:26).contentShape(Rectangle())
                 }.accessibilityLabel("上一项任务")
-                Text("任务 \(index+1) / \(tasks.count)").monospacedDigit()
                 Button {frontTaskID=tasks[(index+1)%tasks.count].id} label:{
                     Image(systemName:"chevron.right").frame(width:28,height:26).contentShape(Rectangle())
                 }.accessibilityLabel("下一项任务")
@@ -1816,26 +1815,23 @@ struct Cloud:View {
             .foregroundStyle(text=="失败" ? Color.orange:["已完成","已暂停","已中断","已取消"].contains(text) ? Color.secondary:Color.primary)
     }
     func automaticContent(_ task:AutomaticTask)->some View {
-        HStack(spacing:8) {
-        VStack(alignment:.leading,spacing:4) {
-            HStack(spacing:8) {
-                Text(task.title).font(.system(size:13,weight:.semibold)).lineLimit(1).truncationMode(.middle)
-                Spacer(minLength:8)
-                if task.status == .active {ActivityGlyph(size:14,active:m.expanded)}
+        HStack(spacing:10) {
+            VStack(alignment:.leading,spacing:4) {
+                Text(task.title).font(RowTypography.title).lineLimit(1).truncationMode(.middle)
+                if let step=task.currentStep,!step.isEmpty,step != task.title {
+                    Text(step).font(RowTypography.caption).foregroundStyle(.secondary).lineLimit(1)
+                }
+            }.frame(maxWidth:.infinity,alignment:.leading)
+            if task.status == .active && !task.steps.isEmpty && task.completedSteps < task.steps.count {
+                Text("已完成 \(task.completedSteps)/\(task.steps.count) 步")
+                    .font(RowTypography.metric).monospacedDigit().foregroundStyle(.secondary).fixedSize()
+            } else {
+                taskTag(task.status.label).fixedSize()
             }
-            HStack(spacing:8) {
-                Text(task.client+" · "+(task.currentStep ?? (task.steps.isEmpty ? "尚未提供步骤":task.status == .completed ? "全部步骤已完成":task.steps.first{$0.status != .completed}?.title ?? "步骤已完成")))
-                    .font(RowTypography.caption).foregroundStyle(.secondary).lineLimit(1)
-                Spacer(minLength:0)
-                if !task.steps.isEmpty {Text("\(task.completedSteps)/\(task.steps.count) 步").font(RowTypography.metric).monospacedDigit().foregroundStyle(.primary)}
-            }
-            if !task.steps.isEmpty || task.status == .active {
-                ActivityTrack(steps:task.steps.map(\.status),active:m.expanded && task.status == .active)
-            }
-        }.padding(.vertical,2).frame(maxWidth:.infinity,alignment:.leading)
-        taskTag(task.status.label).frame(width:64,alignment:.trailing)
-        Image(systemName:"chevron.right").font(.system(size:10)).foregroundStyle(.tertiary).frame(width:12)
         }
+        .frame(minHeight:32)
+        .accessibilityElement(children:.combine)
+        .accessibilityValue(task.client+"，"+task.status.label)
     }
     func stageContent(_ plan:StagePlan,client:String="FlowCloud")->some View {
         HStack(spacing:8) {
