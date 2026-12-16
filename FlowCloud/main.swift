@@ -1519,10 +1519,18 @@ private struct NoticeLabel:View {
         HStack(spacing:8) {
             let summary=NoticeSummary(entry)
             if entry.notificationKey != nil,let app=summary.context {
+                let hasTitle=summary.detail != nil && summary.title != app
                 VStack(alignment:.leading,spacing:2) {
-                    Text(summary.detail == nil ? app:app+" · "+summary.title)
-                        .font(RowTypography.caption).foregroundStyle(.secondary)
-                    Text(summary.detail ?? summary.title).font(RowTypography.title)
+                    HStack(alignment:.firstTextBaseline,spacing:8) {
+                        Text(hasTitle ? summary.title:app)
+                            .font(.system(size:12,weight:.semibold))
+                            .foregroundStyle(.primary).layoutPriority(1)
+                        if hasTitle {
+                            Text(app).font(.system(size:10)).foregroundStyle(.secondary)
+                        }
+                    }
+                    Text(summary.detail ?? summary.title)
+                        .font(.system(size:12)).foregroundStyle(Color.primary.opacity(0.78))
                 }.lineLimit(1).frame(maxWidth:.infinity,alignment:.leading)
             } else {
                 NoticeIcon(entry:entry)
